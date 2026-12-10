@@ -1,0 +1,36 @@
+[graph]
+all-features = true
+# Linux only (it drives nftables, XDP and TC): skip other platforms' dependencies.
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu",
+]
+
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+  "Apache-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = [
+  # notify (config file watching) is CC0-1.0: a public-domain dedication with a
+  # permissive fallback licence. It is fine to depend on, but CC0 expressly withholds
+  # any patent grant, so it is allowed for this one crate rather than globally.
+  { allow = ["CC0-1.0"], crate = "notify" },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
