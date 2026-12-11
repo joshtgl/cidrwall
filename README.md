@@ -263,3 +263,17 @@ incompatible-layout rejection. The namespace test exercises nftables rules witho
 host ruleset and exercises XDP and TCX in isolated interfaces. Building the default feature set also
 compiles and embeds both Aya eBPF objects; `--no-default-features` remains available for a build with
 neither native netlink nor eBPF support. `xdp` and `tc` can be enabled independently.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this project by you, as defined in the Apache-2.0 license, shall be dual
+licensed as above, without any additional terms or conditions.
