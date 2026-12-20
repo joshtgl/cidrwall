@@ -13,6 +13,9 @@ ignore = []
 [licenses]
 allow = [
   "Apache-2.0",
+  # Boost Software License 1.0 (xxhash-rust, via notify), permissive like MIT. Not
+  # the Business Source License, which is BUSL-1.1.
+  "BSL-1.0",
   "ISC",
   "MIT",
   "Unicode-3.0",
