@@ -151,6 +151,11 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
+      # Evaluation reads the standard library's lock file from the toolchain, and --no-build
+      # cannot fetch that itself.
+      - name: Fetch the eBPF toolchain
+        run: nix build --no-link .#cidrwall.toolchain
+
       - name: Evaluate the flake
         run: nix flake check --no-build
 
