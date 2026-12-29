@@ -151,14 +151,8 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      # Evaluation reads the standard library's lock file from the toolchain, and --no-build
-      # cannot fetch that itself.
-      - name: Fetch the eBPF toolchain
-        run: nix build --no-link .#cidrwall.toolchain
-
-      - name: Evaluate the flake
-        run: nix flake check --no-build
-
+      # Only the names: evaluating every VM test in one process, as `nix flake check` does, needs
+      # more memory than a hosted runner has. Each job below evaluates its own check.
       - name: List checks
         id: list
         run: echo "names=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
