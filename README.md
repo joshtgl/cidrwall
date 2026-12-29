@@ -234,9 +234,8 @@ field changes meaning or goes away.
 
 ## Container
 
-The container needs the host network namespace, `CAP_NET_ADMIN`, and `CAP_BPF` for XDP or TCX on
-kernels that separate BPF privilege. It also needs the host bpffs mounted at `/sys/fs/bpf`. An
-nftables-only configuration needs only `CAP_NET_ADMIN`. Mount the Blockmerge output directory read-only so
+The container needs the host network namespace and `CAP_NET_ADMIN`. XDP and TCX also need `CAP_BPF`,
+`CAP_PERFMON` and the host bpffs mounted at `/sys/fs/bpf`. An nftables-only configuration needs only `CAP_NET_ADMIN`. Mount the Blockmerge output directory read-only so
 inotify can observe destination renames.
 Both Debian and Alpine images install only the `libnftnl` and `libmnl` runtime libraries—`nft` is
 not installed. Build both variants with Docker Bake, or build either Dockerfile directly:
