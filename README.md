@@ -411,9 +411,28 @@ field changes meaning or goes away.
 
 ## Container
 
-The container needs the host network namespace and `CAP_NET_ADMIN`. XDP and TCX also need `CAP_BPF`,
-`CAP_PERFMON` and the host bpffs mounted at `/sys/fs/bpf`. An nftables-only configuration needs only `CAP_NET_ADMIN`. Mount the directory with the list files read-only so
-inotify can observe destination renames.
+The container needs the host network namespace and `CAP_NET_ADMIN`. An nftables-only configuration
+needs nothing else. Mount the directory with the list files read-only so inotify can observe
+destination renames.
+
+XDP and TCX also need `CAP_BPF`, `CAP_PERFMON` and the host's bpffs. Mount that at another path than
+`/sys/fs/bpf`, where Docker's default AppArmor profile denies writes, and set `pin_path` to match:
+
+```console
+docker run -d --network host --cap-drop ALL \
+  --cap-add NET_ADMIN --cap-add BPF --cap-add PERFMON \
+  -v /sys/fs/bpf:/bpf -v /srv/cidrwall:/data:ro \
+  cidrwall:debian --config /data/cidrwall.toml
+```
+
+```toml
+[xdp]
+pin_path = "/bpf/cidrwall"
+
+[tc]
+pin_path = "/bpf/cidrwall-tc"
+```
+
 Both Debian and Alpine images install only the `libnftnl` and `libmnl` runtime libraries—`nft` is
 not installed. Build both variants with Docker Bake, or build either Dockerfile directly:
 

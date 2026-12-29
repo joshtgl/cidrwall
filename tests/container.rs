@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 const CONFIG_XDP: &str = r#"
 [xdp]
 mode = "generic"
-pin_path = "/sys/fs/bpf/PINS-xdp"
+pin_path = "/bpf/PINS-xdp"
 ipv4_max_entries = 64
 ipv6_max_entries = 64
 [tc]
-pin_path = "/sys/fs/bpf/PINS-tc"
+pin_path = "/bpf/PINS-tc"
 ipv4_max_entries = 64
 ipv6_max_entries = 64
 [[xdp.rules]]
@@ -164,7 +164,8 @@ fn nftables_needs_only_net_admin() {
 #[ignore = "requires Docker and an image"]
 fn ebpf_needs_bpf_capabilities_and_bpffs() {
     let setup = Setup::new("bpf");
-    let mut privileges = vec!["-v", "/sys/fs/bpf:/sys/fs/bpf"];
+    // Docker's default AppArmor profile denies writes below /sys/fs/bpf inside the container.
+    let mut privileges = vec!["-v", "/sys/fs/bpf:/bpf"];
     for capability in ["NET_ADMIN", "BPF", "PERFMON"] {
         privileges.extend(["--cap-add", capability]);
     }
