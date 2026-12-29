@@ -1,9 +1,11 @@
 # cidrwall
 
-`cidrwall` watches Blockmerge's newline-delimited mixed IPv4/IPv6 CIDR files and enforces them with
-nftables, XDP, TCX, or a combination. nftables rules can cover input, forward, and output traffic.
-XDP drops packets by source address at ingress; TCX drops packets by destination address on selected
-egress interfaces. The daemon never invokes the `nft` or `tc` executable.
+`cidrwall` watches files of IPv4 and IPv6 CIDRs, such as those Blockmerge writes, and enforces them with
+nftables, XDP, TCX, or a combination. Each file is a named list, and rules say what a list is for: which
+interfaces it applies to, and whether it cuts addresses off or only stops the connections they start.
+nftables rules can cover input, forward, and output traffic. XDP drops packets by source address at
+ingress; TCX drops packets by destination address on selected egress interfaces. The daemon never invokes
+the `nft` or `tc` executable.
 
 Each backend stages updates independently and activates them atomically. nftables uses unreferenced
 generation sets; XDP and TCX use independent pairs of pinned LPM-trie slots and switch a control-map
@@ -11,23 +13,75 @@ selector only after the inactive slot is complete. A parse, capacity, or kernel 
 backend's active generation unchanged and does not prevent another backend from accepting a valid
 reload.
 
-The nftables table contains separate interval sets for inbound/outbound IPv4/IPv6 traffic and base
-chains for input, forward, and output. XDP and TCX use separate pinned state beneath
+The nftables table contains separate IPv4 and IPv6 interval sets for each list and base chains for input,
+forward, and output. XDP and TCX use separate pinned state beneath
 `/sys/fs/bpf/cidrwall` and `/sys/fs/bpf/cidrwall-tc` by default. Normal SIGINT/SIGTERM shutdown
 preserves every backend unless cleanup is explicitly enabled.
 
 ## Configuration
 
-Start with [config/cidrwall.toml](config/cidrwall.toml). Zones can be defined directly in it:
+Start with [config/cidrwall.toml](config/cidrwall.toml). Coming from an earlier version, see
+[Upgrading](#upgrading). Lists and zones get names of your choice, which rules then use:
 
 ```toml
+[lists]
+hostile = "/data/hostile.txt"
+scanners = "/data/scanners.txt"
+
 [zones]
 WAN = ["eth0"]
 LOCAL = { interfaces = [], local = true }
 LAN = ["eth1"]
+
+[[xdp.rules]]                          # no contact at all
+list = "hostile"
+ingress_zones = ["WAN"]
+
+[[tc.rules]]
+list = "hostile"
+egress_zones = ["WAN"]
+
+[[xdp.rules]]                          # may answer us, but not start anything
+list = "scanners"
+ingress_zones = ["WAN"]
+connections = "new"
+udp = "track"
 ```
 
-Alternatively, omit `[zones]` and set `zones = "/data/zones.json"` in `[files]` (or pass
+### Lists
+
+A list name has 1 to 32 of the characters `a-z 0-9 _ -` and starts with a letter. `--list NAME=PATH`
+(repeatable) or `CIDRWALL_LIST` (comma-separated) adds a list or overrides its path.
+
+| Rule | Address looked up |
+| --- | --- |
+| `[[xdp.rules]]` | source |
+| `[[tc.rules]]` | destination |
+| `[[rules.input]]` | source, or as set with `match` |
+| `[[rules.output]]` | destination, or as set with `match` |
+| `[[rules.forward]]` | must be set with `match` |
+
+`match` is `"source"` or `"destination"`:
+
+```toml
+[[rules.forward]]
+list = "hostile"
+match = "source"
+ingress_zones = ["WAN"]
+egress_zones = ["LAN"]
+```
+
+An interface can have rules for several lists. If an address is on more than one of them, the strictest
+rule decides. XDP and TCX can each use up to 8 lists; nftables has no limit.
+
+XDP and TCX each keep all their lists in one map, so a packet needs one lookup however many lists there
+are. In return, a list file that cannot be read holds back updates to every list of that backend until
+it is fixed. The lists loaded before stay in force, and the log names the file. In nftables each list
+updates on its own.
+
+### Zones
+
+Zones can be defined in the configuration as above. Alternatively, omit `[zones]` and set `zones = "/data/zones.json"` in `[files]` (or pass
 `--zones`/`CIDRWALL_ZONES`). [config/zones.example.json](config/zones.example.json) accepts either
 the shown map or `{ "zones": [{ "name": "WAN", "interfaces": ["eth0"] }] }`. Inline and file
 definitions are mutually exclusive; an explicit CLI/environment zones path selects the file.
@@ -38,11 +92,12 @@ one forward mapping are paired as a cross product (AND).
 
 By default a rule drops every packet from a listed address, including replies to connections your own
 network opened. For a list of addresses that *start* attacks, you usually want to stop only new
-incoming connections. Set `connections = "new"` on the inbound rule for that:
+incoming connections. Set `connections = "new"` on the rule for that. It is
+valid on XDP, `input` and `forward` rules that match the source:
 
 ```toml
 [[xdp.rules]]
-blocklist = "inbound"
+list = "scanners"
 ingress_zones = ["WAN"]
 connections = "new"                    # "all" (default) or "new"
 udp = "track"                          # "track" or "nftables"; required with "new"
@@ -53,12 +108,13 @@ there is no `udp` setting:
 
 ```toml
 [[rules.input]]
-blocklist = "inbound"
+list = "scanners"
 ingress_zones = ["WAN"]
 connections = "new"
 
 [[rules.forward]]
-blocklist = "inbound"
+list = "scanners"
+match = "source"
 ingress_zones = ["WAN"]
 egress_zones = ["LAN"]
 connections = "new"
@@ -111,17 +167,16 @@ allow_hardware_flowtable_bypass = false
   `allow_hardware_flowtable_bypass = true`.
 - Changing `flow_max_entries` or another map capacity requires `--cleanup xdp` first.
 
-**`udp = "nftables"`** leaves UDP to connection tracking. Each interface also needs an inbound nftables
-rule with `connections = "new"`, normally one for `input` and one for `forward`. That loads the
+**`udp = "nftables"`** leaves UDP to connection tracking. Each interface also needs an nftables rule
+for the same list with `connections = "new"`, normally one for `input` and one for `forward`. That loads the
 list twice, but keeps no state of its own. TCP and ICMP are still decided in XDP.
 
 With nftables, software flowtables carry only established connections, so
-`allow_flowtable_bypass = true` is safe for inbound `"new"` rules. It is not safe for `"all"` or
-outbound rules.
+`allow_flowtable_bypass = true` is safe for `"new"` rules. It is not safe for any other rule.
 
 ### XDP
 
-XDP mappings live in their own section and only accept the inbound blocklist:
+XDP rules live in their own section:
 
 ```toml
 [xdp]
@@ -132,7 +187,7 @@ ipv6_max_entries = 5000000
 cleanup_on_exit = false
 
 [[xdp.rules]]
-blocklist = "inbound"
+list = "scanners"
 ingress_zones = ["WAN"]
 ```
 
@@ -145,30 +200,28 @@ a gap in enforcement. A link keeps the mode it was created with; run `--cleanup 
 LPM tries exist per address family, so capacity should account for both slots. The default is five
 million prefixes per map and can be reduced for smaller systems.
 
-An XDP ingress interface may not also appear in an nftables inbound input/forward rule by default,
-because that commonly indicates accidental duplicate policy. Set
+The same list may not be matched by source on the same interface in both an XDP and an nftables rule by
+default, because that commonly indicates accidental duplicate policy. Set
 `xdp.allow_nftables_overlap = true` when the overlap is intentional. The overlap that
-`udp = "nftables"` requires is always allowed. nftables outbound mappings and
-inbound mappings on other interfaces remain available alongside XDP.
+`udp = "nftables"` requires is always allowed. Other lists, other interfaces, and rules that match the
+destination are not affected.
 
 ### TCX
 
-TCX mappings accept only the outbound blocklist and apply equally to locally generated and forwarded
-IP traffic leaving the selected interfaces:
+TCX rules apply equally to locally generated and forwarded IP traffic leaving the selected interfaces:
 
 ```toml
 [tc]
 pin_path = "/sys/fs/bpf/cidrwall-tc"
 ipv4_max_entries = 5000000
 ipv6_max_entries = 5000000
-populate_batch_elements = 2000
 attach_order = "first"                 # first or last
 allow_nftables_overlap = false
 allow_hardware_flowtable_bypass = false
 cleanup_on_exit = false
 
 [[tc.rules]]
-blocklist = "outbound"
+list = "hostile"
 egress_zones = ["WAN"]
 ```
 
@@ -182,7 +235,7 @@ TC-protected interface are rejected because they can bypass TCX, unless
 `allow_hardware_flowtable_bypass = true` is explicitly set. Detecting hardware flowtables requires a
 build with `native-netlink`; without it, the same override is required to start TC.
 
-An interface may not also appear in an nftables outbound output/forward rule by default. Set
+The same list may not also be matched by destination on the same interface in nftables by default. Set
 `tc.allow_nftables_overlap = true` when duplicate enforcement is intentional.
 
 ### Validation, files and activation
@@ -192,11 +245,9 @@ fields are rejected before netlink is opened. Flowtables are queried directly ov
 contains any protected interface, startup/reconciliation fails unless
 `allow_flowtable_bypass = true` is explicitly set.
 
-`[files].inbound` and `[files].outbound` are optional when no rule mapping references the
-corresponding blocklist. A referenced direction must have a configured path, and a configured path
-must exist when that direction is loaded. Unused directions are not staged, watched, or
-reconciled. An explicitly configured empty file remains valid and activates empty IPv4/IPv6 sets
-for that direction.
+Every list that a rule uses must be defined, and its file must exist when it is loaded. A list that no
+rule uses is not loaded or watched, and its file need not exist. An empty file is valid and blocks
+nothing.
 
 All file paths, table settings, timing settings, and the flowtable override have CLI flags and
 `CIDRWALL_*` environment overrides. Use `cidrwall --help` for their exact names. Validate and show
@@ -206,7 +257,7 @@ the expanded mappings without changing the firewall:
 cidrwall --config ./config/cidrwall.toml --check
 ```
 
-Blocklist syntax remains producer-neutral:
+List files can come from any producer:
 
 ```text
 # generated 2026-08-18T12:00:00Z
@@ -221,18 +272,17 @@ rejected. Adjacent CIDRs are coalesced into one nftables interval while streamin
 
 `populate_batch_elements` bounds the number of nftables interval-boundary elements held in each
 population transaction (default `2000`). `batch_page_bytes` controls the page size within that
-bounded transaction (default `131072`). Each direction is staged, health-checked, atomically
-activated, and cleaned up before replacement of the other direction begins. This temporarily
-retains only the old and new generations for one direction at a time. Userspace memory is bounded
+bounded transaction (default `131072`). Each list is staged, health-checked, atomically
+activated, and cleaned up before replacement of the next one begins. This temporarily
+retains the old and new generations of one list at a time. Userspace memory is bounded
 by the configured population size instead of the complete list.
 
-Tables created by releases before the generation layout are intentionally incompatible. If the
-configured table exists without the current layout marker, cidrwall exits without modifying it;
-remove that table explicitly before starting the new release.
+If the configured table exists without a layout marker that cidrwall recognizes, cidrwall exits without
+modifying it; remove that table explicitly before starting.
 
 Every staged generation is checked with the same set-presence and logical-element-count checks
 used by periodic reconciliation before its rules are activated. A rejected reload retains the
-known-good active generation. If startup cannot stage, verify, and activate both directions,
+known-good active generation. If startup cannot stage, verify, and activate every list,
 cidrwall exits nonzero instead of running without a tracked active generation; any pre-existing
 nftables table remains preserved for inspection.
 
@@ -251,6 +301,28 @@ cidrwall --config ./config/cidrwall.toml --cleanup all
 Cleanup verifies cidrwall's layout marker before removing state; it does not remove unrecognized
 tables or pinned maps.
 
+### Upgrading
+
+Versions up to 0.1.3 had exactly two lists, `inbound` and `outbound`. Their configurations are refused and
+need these changes, together with the upgrade:
+
+| Before | Now |
+| --- | --- |
+| `[files]` `inbound = "…"`, `outbound = "…"` | `[lists]` with the same two lines; `zones` stays in `[files]` |
+| `blocklist = "inbound"` | `list = "inbound"` |
+| `[[rules.forward]]` with `blocklist = "inbound"` | also `match = "source"` |
+| `[[rules.forward]]` with `blocklist = "outbound"` | also `match = "destination"` |
+| `populate_batch_elements` in `[xdp]` or `[tc]` | remove it; it only remains in `[nftables]` |
+| `--inbound PATH`, `CIDRWALL_INBOUND` | `--list inbound=PATH`, `CIDRWALL_LIST=inbound=PATH` |
+| `--outbound PATH`, `CIDRWALL_OUTBOUND` | `--list outbound=PATH`, `CIDRWALL_LIST=outbound=PATH` |
+| Metric label `direction` | removed, or `list`; see [Metrics](#metrics) |
+| nftables drops in `cidrwall_packets_total` | `cidrwall_list_dropped_packets_total` |
+| Status file `version` 1 | `version` 2; see [Status file](#status-file) |
+
+Check the new configuration with `--check` first. While a configuration is refused, the rules already in
+the kernel stay in force, but lists no longer update and nothing is enforced after a reboot. The new
+version takes over the state of the old one without a gap. nftables drop counters start again from zero.
+
 ## Metrics
 
 cidrwall can serve Prometheus metrics at `/metrics`. The listener is disabled by default; enable it
@@ -260,7 +332,7 @@ and both the flag and the environment variable accept comma-separated addresses.
 bracketed, and `[::]:9737` listens dual-stack unless `net.ipv6.bindv6only` is set. The endpoint has
 no authentication, so keep it on loopback unless a firewall restricts who can reach it.
 
-A listen address that cannot be bound never stops cidrwall from enforcing blocklists. Each address
+A listen address that cannot be bound never stops cidrwall from enforcing its lists. Each address
 is bound on its own thread and retried in the background, backing off from one second to one minute,
 so an address assigned after startup is picked up once it appears. The first failure, and any
 change in the error, is logged as a warning.
@@ -268,24 +340,28 @@ Packet counters are read from the kernel when a scrape arrives.
 
 | Metric | Labels | Meaning |
 | --- | --- | --- |
-| `cidrwall_packets_total`, `cidrwall_bytes_total` | `backend`, `direction`, `interface`, `family`, `verdict` | Traffic evaluated against a blocklist |
+| `cidrwall_packets_total`, `cidrwall_bytes_total` | `backend`, `interface`, `family`, `verdict` | Traffic evaluated by XDP or TC |
+| `cidrwall_list_dropped_packets_total`, `cidrwall_list_dropped_bytes_total` | `backend`, `list`, `family` | Traffic dropped because of a list |
 | `cidrwall_xdp_flow_events_total` | `event` | `udp = "track"` activity: `created`, `create_failed`, `matched` (replies passed) and `unmatched` (dropped) |
-| `cidrwall_loaded_entries` | `backend`, `direction`, `family` | nftables interval elements or eBPF LPM prefixes in the active generation |
-| `cidrwall_source_cidrs` | `backend`, `direction` | CIDRs read from the blocklist file for the active generation |
-| `cidrwall_active_slot` | `backend`, `direction` | Active A/B map slot (XDP and TC only) |
-| `cidrwall_last_apply_success_timestamp_seconds` | `backend`, `direction` | Unix time of the last successful apply |
-| `cidrwall_last_apply_ok` | `backend`, `direction` | `1` when the most recent apply succeeded |
-| `cidrwall_apply_failures_total` | `backend`, `direction` | Rejected reloads; the previous generation stayed active |
+| `cidrwall_loaded_entries` | `backend`, `family`, `list`\* | nftables interval elements or eBPF LPM prefixes in the active generation |
+| `cidrwall_source_cidrs` | `backend`, `list` | CIDRs read from the list's file for the active generation |
+| `cidrwall_active_slot` | `backend` | Active A/B map slot (XDP and TC only) |
+| `cidrwall_last_apply_success_timestamp_seconds` | `backend`, `list`\* | Unix time of the last successful apply |
+| `cidrwall_last_apply_ok` | `backend`, `list`\* | `1` when the most recent apply succeeded |
+| `cidrwall_apply_failures_total` | `backend`, `list`\* | Rejected reloads; the previous generation stayed active |
 | `cidrwall_reconcile_failures_total` | | Periodic reconciliations that reported an error |
 | `cidrwall_scrape_errors_total` | `source` | Scrapes that could not read a backend's kernel counters |
 | `cidrwall_build_info` | `version` | Always `1` |
 
+\* Only for nftables. XDP and TC load all their lists together.
+
 XDP and TC count `drop` and `pass` per attached interface; `family="other"` covers non-IP and
 truncated frames, and `interface=""` collects packets from an interface without its own counter
 entry. Their counters live in pinned per-CPU maps, so they survive daemon restarts until
-`--cleanup` removes the pins. nftables counts drops only, through named counter objects
-(`inbound_ipv4_drops`, `outbound_ipv6_drops`, …) that keep their values across reloads; its series
-have `interface=""` because one rule covers every protected interface.
+`--cleanup` removes the pins. Only their counters per list start again from zero with the daemon. A
+packet from an address on several lists counts for one of them: the first, alphabetically, whose rule
+decided. nftables counts drops only, through named counter objects (`hostile_source_ipv4_drops`, …) that
+keep their values across reloads.
 
 ## Status file
 
@@ -296,22 +372,29 @@ can tell a stuck daemon by `updated`. The NixOS module creates `/run/cidrwall` f
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "updated": 1795131877,
   "enforcement": [
     {
       "backend": "xdp",
-      "direction": "inbound",
       "interfaces": ["wan0"],
       "ipv4Prefixes": 3479555,
       "ipv6Prefixes": 37676,
-      "sourceCidrs": 3517231,
       "activeSlot": 1,
       "lastSuccess": 1795131837,
       "lastApplyOk": true,
       "applyFailures": 0,
       "dropped": { "packets": 1204, "bytes": 72240 },
-      "passed": { "packets": 9921340, "bytes": 8120339120 }
+      "passed": { "packets": 9921340, "bytes": 8120339120 },
+      "lists": [
+        {
+          "name": "scanners",
+          "sourceCidrs": 3517231,
+          "lastSuccess": 1795131837,
+          "lastApplyOk": true,
+          "dropped": { "packets": 1204, "bytes": 72240 }
+        }
+      ]
     }
   ],
   "reconcileFailures": 0,
@@ -319,16 +402,17 @@ can tell a stuck daemon by `updated`. The NixOS module creates `/run/cidrwall` f
 }
 ```
 
-There is one `enforcement` entry per backend and direction, with the same values as the metrics of
-that name; packet counters are summed over interfaces and families. `lastApplyOk` is false until
-the first apply, and `passed` is null for nftables, which counts drops only. `counterErrors` names
+There is one `enforcement` entry per backend, with the same values as the metrics of that name; packet
+counters are summed over interfaces and families. `lastSuccess` is the oldest of its lists' values, and
+`lastApplyOk` is false until every list has been applied. `passed` is null for nftables, which counts
+drops only. `counterErrors` names
 the backends whose counters could not be read for this snapshot. `version` changes only when a
 field changes meaning or goes away.
 
 ## Container
 
 The container needs the host network namespace and `CAP_NET_ADMIN`. XDP and TCX also need `CAP_BPF`,
-`CAP_PERFMON` and the host bpffs mounted at `/sys/fs/bpf`. An nftables-only configuration needs only `CAP_NET_ADMIN`. Mount the Blockmerge output directory read-only so
+`CAP_PERFMON` and the host bpffs mounted at `/sys/fs/bpf`. An nftables-only configuration needs only `CAP_NET_ADMIN`. Mount the directory with the list files read-only so
 inotify can observe destination renames.
 Both Debian and Alpine images install only the `libnftnl` and `libmnl` runtime libraries—`nft` is
 not installed. Build both variants with Docker Bake, or build either Dockerfile directly:
