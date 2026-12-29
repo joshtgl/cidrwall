@@ -8,12 +8,12 @@ PEER, PEER6 = "192.0.2.3", "2001:db8:1::3"
 ROUTER, ROUTER6 = "192.0.2.1", "2001:db8:1::1"
 CLIENT, CLIENT6 = "10.0.0.2", "fd00::2"
 
-NFT_READY = "activated blocklist generations: reason=startup"
-XDP_READY = "activated XDP blocklist: reason=startup"
+NFT_READY = "activated all nftables lists: reason=startup"
+XDP_READY = "activated XDP lists: reason=startup"
 TC_READY = "attached TCX:"
 
 BASE = """
-[files]
+[lists]
 inbound = "/lists/inbound.txt"
 outbound = "/lists/outbound.txt"
 [zones]

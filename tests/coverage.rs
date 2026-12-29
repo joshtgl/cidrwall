@@ -38,6 +38,9 @@ fn config_keys() -> BTreeSet<String> {
         match section.as_str() {
             // Zone names are the user's own.
             "zones" => {}
+            "lists" => {
+                keys.insert("lists.NAME".into());
+            }
             "rules" => {
                 for chain in fields("[rules]") {
                     for field in fields(&format!("[[rules.{chain}]]")) {
@@ -112,7 +115,10 @@ fn every_option_has_a_scenario() {
             if option.starts_with("files.") {
                 text += &repository("nix/tests/prelude.py");
             }
-            let name = option.rsplit('.').next().unwrap();
+            let name = match option.as_str() {
+                "lists.NAME" => "[lists]",
+                _ => option.rsplit('.').next().unwrap(),
+            };
             assert!(text.contains(name), "{scenario} never mentions {option}");
         }
     }

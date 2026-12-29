@@ -79,6 +79,10 @@ impl Namespace {
         command
     }
 
+    pub fn output(&self, program: &str, arguments: &[&str]) -> String {
+        run(self.command(program).args(arguments))
+    }
+
     pub fn nft(&self, script: &str) -> String {
         run(self.command("nft").arg(script))
     }
@@ -263,7 +267,7 @@ impl Topology {
         self.bpffs().join(name)
     }
 
-    /// Replace a blocklist the way Blockmerge does: write aside, then rename.
+    /// Replace a list the way Blockmerge does: write aside, then rename.
     pub fn list(&self, name: &str, entries: &[&str]) {
         let staged = self.dir.join(format!(".{name}.tmp"));
         let mut text = String::from("# generated\n");
@@ -371,16 +375,16 @@ impl Topology {
         })
     }
 
-    pub fn packets(
-        &self,
-        backend: &str,
-        direction: &str,
-        interface: &str,
-        family: &str,
-        verdict: &str,
-    ) -> u64 {
+    pub fn packets(&self, backend: &str, interface: &str, family: &str, verdict: &str) -> u64 {
         self.metric(&format!(
-            "cidrwall_packets_total{{backend=\"{backend}\",direction=\"{direction}\",interface=\"{interface}\",family=\"{family}\",verdict=\"{verdict}\"}}"
+            "cidrwall_packets_total{{backend=\"{backend}\",interface=\"{interface}\",family=\"{family}\",verdict=\"{verdict}\"}}"
+        ))
+        .unwrap_or(0)
+    }
+
+    pub fn list_drops(&self, backend: &str, list: &str, family: &str) -> u64 {
+        self.metric(&format!(
+            "cidrwall_list_dropped_packets_total{{backend=\"{backend}\",list=\"{list}\",family=\"{family}\"}}"
         ))
         .unwrap_or(0)
     }
@@ -394,9 +398,10 @@ impl Drop for Topology {
 }
 
 const PREAMBLE: &str = r#"
-[files]
+[lists]
 inbound = "$DIR/inbound.txt"
 outbound = "$DIR/outbound.txt"
+extra = "$DIR/extra.txt"
 [zones]
 WAN = ["wan0"]
 LAN = ["lan0"]

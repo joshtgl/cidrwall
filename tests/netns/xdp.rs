@@ -1,6 +1,6 @@
 use crate::harness::*;
 
-const READY: &str = "activated XDP blocklist: reason=startup";
+const READY: &str = "activated XDP lists: reason=startup";
 
 fn hybrid(cleanup_on_exit: bool) -> String {
     format!(
@@ -10,13 +10,12 @@ mode = "generic"
 pin_path = "$BPF/xdp"
 ipv4_max_entries = 1024
 ipv6_max_entries = 1024
-populate_batch_elements = 2
 cleanup_on_exit = {cleanup_on_exit}
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 [[rules.output]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 "#
     )
@@ -39,9 +38,9 @@ fn runs_beside_nftables_output_and_reloads_independently() {
         .join(net.router.ifindex("wan0").to_string());
     assert!(link.exists(), "XDP link was not pinned");
     net.wan.assert_no_ping(ROUTER_WAN);
-    assert!(net.packets("xdp", "inbound", "wan0", "ipv4", "drop") > 0);
+    assert!(net.packets("xdp", "wan0", "ipv4", "drop") > 0);
     assert!(
-        net.metric(r#"cidrwall_active_slot{backend="xdp",direction="inbound"}"#)
+        net.metric(r#"cidrwall_active_slot{backend="xdp"}"#)
             .is_some()
     );
     net.router.assert_no_ping(WAN_B);
@@ -62,7 +61,7 @@ fn restart_swaps_the_program_and_keeps_counters() {
     let config = net.config("xdp", &hybrid(false));
     let daemon = net.start(&config, READY);
     net.wan.assert_no_ping(ROUTER_WAN);
-    let drops = || net.packets("xdp", "inbound", "wan0", "ipv4", "drop");
+    let drops = || net.packets("xdp", "wan0", "ipv4", "drop");
     let before = drops();
     assert!(before > 0);
     daemon.stop();

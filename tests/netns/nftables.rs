@@ -1,21 +1,23 @@
 use crate::harness::*;
 
-const READY: &str = "activated blocklist generations: reason=startup";
+const READY: &str = "activated all nftables lists: reason=startup";
 const EVERY_CHAIN: &str = r#"
 [nftables]
 populate_batch_elements = 2
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 [[rules.forward]]
-blocklist = "inbound"
+list = "inbound"
+match = "source"
 ingress_zones = ["WAN"]
 egress_zones = ["LAN"]
 [[rules.output]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 [[rules.forward]]
-blocklist = "outbound"
+list = "outbound"
+match = "destination"
 ingress_zones = ["LAN"]
 egress_zones = ["WAN"]
 "#;
@@ -27,8 +29,8 @@ fn listed() -> Topology {
     net
 }
 
-fn drops(net: &Topology, direction: &str) -> u64 {
-    net.packets("nftables", direction, "", "ipv4", "drop")
+fn drops(net: &Topology, list: &str) -> u64 {
+    net.list_drops("nftables", list, "ipv4")
 }
 
 #[test]
@@ -43,8 +45,10 @@ fn blocks_in_every_chain_and_counts_drops() {
     assert!(drops(&net, "inbound") > 0);
     assert!(drops(&net, "outbound") > 0);
     assert!(
-        net.metric(r#"cidrwall_last_apply_success_timestamp_seconds{backend="nftables",direction="inbound"}"#)
-            .is_some_and(|value| value > 0)
+        net.metric(
+            r#"cidrwall_last_apply_success_timestamp_seconds{backend="nftables",list="inbound"}"#
+        )
+        .is_some_and(|value| value > 0)
     );
     assert!(
         net.metrics_from("[::1]:9737")
@@ -53,7 +57,7 @@ fn blocks_in_every_chain_and_counts_drops() {
     assert!(
         net.router
             .nft("list counters table inet cidrwall")
-            .contains("counter inbound_ipv4_drops")
+            .contains("counter inbound_source_ipv4_drops")
     );
     daemon.stop();
     // Shutdown preserves enforcement unless cleanup is requested.
@@ -68,11 +72,11 @@ fn invalid_reload_keeps_the_active_generation() {
     let _daemon = net.start(&net.config("nft", EVERY_CHAIN), READY);
     net.list("inbound", &["192.0.2.2/32", "192.0.2.4/32", "not-a-cidr"]);
     eventually("the rejected reload to be counted", || {
-        net.metric(r#"cidrwall_apply_failures_total{backend="nftables",direction="inbound"}"#)
+        net.metric(r#"cidrwall_apply_failures_total{backend="nftables",list="inbound"}"#)
             .is_some_and(|value| value > 0)
     });
     assert_eq!(
-        net.metric(r#"cidrwall_last_apply_ok{backend="nftables",direction="inbound"}"#),
+        net.metric(r#"cidrwall_last_apply_ok{backend="nftables",list="inbound"}"#),
         Some(0)
     );
     net.wan.assert_no_ping(ROUTER_WAN);
@@ -80,7 +84,7 @@ fn invalid_reload_keeps_the_active_generation() {
 
 #[test]
 #[ignore = "requires root"]
-fn valid_reload_replaces_one_direction_and_keeps_counters() {
+fn valid_reload_replaces_one_list_and_keeps_counters() {
     let net = listed();
     let _daemon = net.start(&net.config("nft", EVERY_CHAIN), READY);
     net.wan.assert_no_ping(ROUTER_WAN);
@@ -97,21 +101,21 @@ fn valid_reload_replaces_one_direction_and_keeps_counters() {
 
 const INBOUND_ONLY: &str = r#"
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 "#;
 
 #[test]
 #[ignore = "requires root"]
-fn unused_direction_creates_no_sets() {
+fn unused_list_creates_no_sets() {
     let net = listed();
     let config = net.config("inbound-only", INBOUND_ONLY);
     let _daemon = net.start(&config, READY);
     net.wan.assert_no_ping(ROUTER_WAN);
     net.router.assert_ping(WAN_B);
     let table = net.router.nft("list table inet cidrwall");
-    assert!(table.contains("set in_"), "{table}");
-    assert!(!table.contains("set out_"), "{table}");
+    assert!(table.contains("set inbound_"), "{table}");
+    assert!(!table.contains("set outbound_"), "{table}");
 }
 
 #[test]

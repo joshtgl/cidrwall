@@ -44,16 +44,15 @@ fn main() -> Result<()> {
     if cli.check {
         let zones = config.load_zones()?;
         for rule in render(&config.resolve_rules(&zones)?) {
-            println!("nftables: {rule:?}");
+            println!("nftables: {rule}");
         }
-        for (interface, filter) in config.resolve_xdp_filters(&zones)? {
-            println!(
-                "xdp: blocklist=inbound ingress={interface}{}",
-                filter.describe()
-            );
+        for ((interface, list), filter) in config.resolve_xdp_filters(&zones)? {
+            println!("xdp: list={list} ingress={interface}{}", filter.describe());
         }
-        for interface in config.resolve_tc_interfaces(&zones)? {
-            println!("tc: blocklist=outbound egress={interface}");
+        for (interface, lists) in config.resolve_tc_lists(&zones)? {
+            for list in lists {
+                println!("tc: list={list} egress={interface}");
+            }
         }
         return Ok(());
     }

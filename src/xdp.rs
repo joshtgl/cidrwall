@@ -1,26 +1,21 @@
 use crate::{
-    blocklist::{self, AddressPrefix},
-    config::{Config, Xdp as XdpConfig, XdpFilter, XdpMode as ConfigMode, open_blocklist},
-    counters::{COUNTERS, COUNTERS_UNKNOWN, CounterMaps},
+    config::{Config, ListName, Xdp as XdpConfig, XdpFilter, XdpMode as ConfigMode},
+    counters::CounterMaps,
+    ebpf_lists::{self, Capacity, ListMaps, resolve_interfaces},
     metrics::ApplyStats,
     tcx::{self, TcxLinks},
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{
-        Array, HashMap, Map, MapData, PerCpuArray,
-        lpm_trie::{Key, LpmTrie},
-    },
+    maps::{Map, MapData, PerCpuArray},
     programs::{
         SchedClassifier, Xdp, XdpMode,
         links::{FdLink, PinnedLink},
         xdp::XdpLink,
     },
 };
-use cidrwall_common::{
-    Control, FlowEvent, LAYOUT_VERSION, MODE_ALL, MODE_NEW_NFTABLES, MODE_NEW_TRACK, SLOT_COUNT,
-};
+use cidrwall_common::{FlowEvent, Policy};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::TryInto,
@@ -28,26 +23,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const CONTROL: &str = "CONTROL";
-const IPV4_A: &str = "IPV4_A";
-const IPV4_B: &str = "IPV4_B";
-const IPV6_A: &str = "IPV6_A";
-const IPV6_B: &str = "IPV6_B";
-const MODES: &str = "MODES";
+const LABEL: &str = "XDP";
 const FLOWS: &str = "FLOWS";
 const FLOW_EVENTS: &str = "FLOW_EVENTS";
-const MAP_NAMES: [&str; 10] = [
-    CONTROL,
-    IPV4_A,
-    IPV4_B,
-    IPV6_A,
-    IPV6_B,
-    COUNTERS,
-    COUNTERS_UNKNOWN,
-    MODES,
-    FLOWS,
-    FLOW_EVENTS,
-];
 const PROGRAM: &str = "cidrwall";
 const TRACKER: &str = "cidrwall_track";
 const FLOW_TIMEOUT_NS: &str = "FLOW_TIMEOUT_NS";
@@ -56,80 +34,51 @@ const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cidrwall-xdp"));
 const LINKS: &str = "links";
 const TRACKER_LINKS: &str = "track-links";
 
-type V4Trie = LpmTrie<MapData, [u8; 4], u8>;
-type V6Trie = LpmTrie<MapData, [u8; 16], u8>;
+/// The filter for each interface and list.
+type Filters = BTreeMap<(String, ListName), XdpFilter>;
 
 pub struct XdpManager {
     config: XdpConfig,
-    named_filters: BTreeMap<String, XdpFilter>,
+    filters: Filters,
     interfaces: BTreeMap<u32, String>,
-    filters: BTreeMap<u32, XdpFilter>,
+    policies: BTreeMap<u32, Policy>,
     _ebpf: Ebpf,
-    control: Array<MapData, Control>,
-    ipv4_a: V4Trie,
-    ipv4_b: V4Trie,
-    ipv6_a: V6Trie,
-    ipv6_b: V6Trie,
-    modes: HashMap<MapData, u32, u32>,
+    lists: ListMaps,
     counters: CounterMaps,
     links: BTreeMap<u32, PinnedLink>,
     trackers: TcxLinks,
 }
 
 impl XdpManager {
-    pub fn new(config: &Config, named_filters: BTreeMap<String, XdpFilter>) -> Result<Self> {
+    pub fn new(config: &Config, filters: Filters) -> Result<Self> {
         let xdp = config.xdp.clone();
         fs::create_dir_all(&xdp.pin_path)
             .with_context(|| format!("create XDP pin directory {}", xdp.pin_path.display()))?;
         fs::create_dir_all(link_dir(&xdp))
             .with_context(|| format!("create XDP link directory {}", link_dir(&xdp).display()))?;
 
-        let interfaces = resolve_interfaces(named_filters.keys().cloned().collect())?;
-        let filters = filters_by_index(&interfaces, &named_filters);
+        let interfaces = resolve_interfaces(LABEL, names(&filters))?;
+        let capacity = Capacity {
+            ipv4: xdp.ipv4_max_entries,
+            ipv6: xdp.ipv6_max_entries,
+        };
         let flow_timeout_ns = xdp.flow_timeout_secs.saturating_mul(1_000_000_000);
         let mut loader = EbpfLoader::new();
         loader
             .default_map_pin_directory(&xdp.pin_path)
-            .map_max_entries(IPV4_A, xdp.ipv4_max_entries)
-            .map_max_entries(IPV4_B, xdp.ipv4_max_entries)
-            .map_max_entries(IPV6_A, xdp.ipv6_max_entries)
-            .map_max_entries(IPV6_B, xdp.ipv6_max_entries)
             .map_max_entries(FLOWS, xdp.flow_max_entries)
             .override_global(FLOW_TIMEOUT_NS, &flow_timeout_ns, true);
+        ListMaps::configure(&mut loader, capacity);
         let mut ebpf = loader.load(OBJECT).context("load cidrwall XDP object")?;
 
-        let mut control: Array<_, Control> = ebpf
-            .take_map(CONTROL)
-            .context("XDP object has no CONTROL map")?
-            .try_into()?;
-        let current = control.get(&0, 0)?;
-        if current.layout_version == 0 {
-            control.set(
-                0,
-                &Control {
-                    layout_version: LAYOUT_VERSION,
-                    active_slot: 0,
-                },
-                0,
-            )?;
-        } else if current.layout_version != LAYOUT_VERSION || current.active_slot >= SLOT_COUNT {
-            bail!(
-                "{} contains an incompatible XDP map layout (version={}, active_slot={})",
-                xdp.pin_path.display(),
-                current.layout_version,
-                current.active_slot
-            );
-        }
-
-        let ipv4_a = take_v4(&mut ebpf, IPV4_A)?;
-        let ipv4_b = take_v4(&mut ebpf, IPV4_B)?;
-        let ipv6_a = take_v6(&mut ebpf, IPV6_A)?;
-        let ipv6_b = take_v6(&mut ebpf, IPV6_B)?;
-        let modes = ebpf
-            .take_map(MODES)
-            .context("XDP object has no MODES map")?
-            .try_into()?;
-        let counters = CounterMaps::take(&mut ebpf, "XDP")?;
+        let lists = ListMaps::take(
+            &mut ebpf,
+            LABEL,
+            config.xdp_lists(),
+            capacity,
+            &xdp.pin_path,
+        )?;
+        let counters = CounterMaps::take(&mut ebpf, LABEL)?;
         let links = open_owned_links(&xdp, interfaces.keys().copied().collect())?;
 
         let program: &mut Xdp = ebpf
@@ -137,10 +86,7 @@ impl XdpManager {
             .context("XDP object has no cidrwall program")?
             .try_into()?;
         program.load().context("load cidrwall XDP program")?;
-        if filters
-            .values()
-            .any(|filter| *filter == XdpFilter::NewTracked)
-        {
+        if config.tracks_flows() {
             let tracker: &mut SchedClassifier = ebpf
                 .program_mut(TRACKER)
                 .context("XDP object has no cidrwall_track program")?
@@ -154,118 +100,27 @@ impl XdpManager {
 
         let mut manager = Self {
             config: xdp,
-            named_filters,
-            interfaces,
             filters,
+            interfaces,
+            policies: BTreeMap::new(),
             _ebpf: ebpf,
-            control,
-            ipv4_a,
-            ipv4_b,
-            ipv6_a,
-            ipv6_b,
-            modes,
+            lists,
             counters,
             links,
             trackers,
         };
         // Flows must be recorded before any interface starts relying on them.
         manager.start_tracking()?;
-        manager.sync_modes()?;
+        // Lists and policies stay as an earlier run left them until the first load. An interface
+        // that run did not have drops everything they contain in the meantime.
+        manager.policies = manager.policies()?;
         manager.replace_link_programs()?;
         manager.reconcile_links()?;
         Ok(manager)
     }
 
     pub fn reload(&mut self, config: &Config, reason: &str) -> Result<ApplyStats> {
-        let active = self.control.get(&0, 0)?.active_slot;
-        let inactive = 1 - active;
-        self.clear_slot(inactive)?;
-
-        let path = config
-            .blocklist_path(crate::config::Direction::Inbound)
-            .context("inbound blocklist is not configured for XDP")?;
-        let reader = open_blocklist(path)?;
-        let mut ipv4 = 0u64;
-        let mut ipv6 = 0u64;
-        let result = blocklist::stream_chunks(
-            reader,
-            self.config.populate_batch_elements as usize,
-            |chunk| {
-                for interval in chunk {
-                    for prefix in blocklist::interval_prefixes(*interval) {
-                        match prefix {
-                            AddressPrefix::V4 {
-                                address,
-                                prefix_len,
-                            } => {
-                                if ipv4 >= u64::from(self.config.ipv4_max_entries) {
-                                    bail!(
-                                        "XDP IPv4 map capacity exceeded ({})",
-                                        self.config.ipv4_max_entries
-                                    );
-                                }
-                                self.v4_mut(inactive).insert(
-                                    &Key::new(u32::from(prefix_len), address.octets()),
-                                    &1,
-                                    0,
-                                )?;
-                                ipv4 += 1;
-                            }
-                            AddressPrefix::V6 {
-                                address,
-                                prefix_len,
-                            } => {
-                                if ipv6 >= u64::from(self.config.ipv6_max_entries) {
-                                    bail!(
-                                        "XDP IPv6 map capacity exceeded ({})",
-                                        self.config.ipv6_max_entries
-                                    );
-                                }
-                                self.v6_mut(inactive).insert(
-                                    &Key::new(u32::from(prefix_len), address.octets()),
-                                    &1,
-                                    0,
-                                )?;
-                                ipv6 += 1;
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            },
-        );
-        let stats = match result {
-            Ok(stats) => stats,
-            Err(error) => {
-                if let Err(clear) = self.clear_slot(inactive) {
-                    log::error!("failed to clear rejected XDP staging slot: {clear:#}");
-                }
-                return Err(error)
-                    .with_context(|| format!("stage XDP blocklist {}", path.display()));
-            }
-        };
-
-        self.control.set(
-            0,
-            &Control {
-                layout_version: LAYOUT_VERSION,
-                active_slot: inactive,
-            },
-            0,
-        )?;
-        if let Err(error) = self.clear_slot(active) {
-            log::error!("obsolete XDP slot cleanup deferred: {error:#}");
-        }
-        log::info!(
-            "activated XDP blocklist: reason={reason} path={} ipv4_prefixes={ipv4} ipv6_prefixes={ipv6} slot={inactive}",
-            path.display()
-        );
-        Ok(ApplyStats {
-            ipv4_prefixes: ipv4,
-            ipv6_prefixes: ipv6,
-            source_cidrs: stats.cidrs,
-            slot: inactive,
-        })
+        self.lists.reload(config, &self.policies, reason)
     }
 
     pub fn interfaces(&self) -> &BTreeMap<u32, String> {
@@ -273,13 +128,7 @@ impl XdpManager {
     }
 
     pub fn reconcile(&mut self) -> Result<()> {
-        let state = self.control.get(&0, 0)?;
-        if state.layout_version != LAYOUT_VERSION || state.active_slot >= SLOT_COUNT {
-            bail!("XDP control map has an incompatible layout");
-        }
-        // An interface that was recreated has a new index and no program.
-        self.interfaces = resolve_interfaces(self.named_filters.keys().cloned().collect())?;
-        self.filters = filters_by_index(&self.interfaces, &self.named_filters);
+        self.interfaces = resolve_interfaces(LABEL, names(&self.filters))?;
         let obsolete: Vec<_> = self
             .links
             .keys()
@@ -293,14 +142,19 @@ impl XdpManager {
         }
         let tracked = self.tracked_interfaces();
         self.trackers.repair(&mut self._ebpf, &tracked)?;
-        self.sync_modes()?;
+        self.policies = self.policies()?;
+        self.lists.sync_policies(&self.policies)?;
         self.reconcile_links()
     }
 
     fn tracked_interfaces(&self) -> BTreeMap<u32, String> {
         self.interfaces
             .iter()
-            .filter(|(ifindex, _)| self.filters.get(ifindex) == Some(&XdpFilter::NewTracked))
+            .filter(|(_, name)| {
+                self.filters.iter().any(|((interface, _), filter)| {
+                    interface == *name && *filter == XdpFilter::NewTracked
+                })
+            })
             .map(|(ifindex, name)| (*ifindex, name.clone()))
             .collect()
     }
@@ -316,29 +170,23 @@ impl XdpManager {
         self.trackers.replace(&mut self._ebpf, &tracked)
     }
 
-    /// Make the map hold exactly the configured filters.
-    fn sync_modes(&mut self) -> Result<()> {
-        for (ifindex, filter) in &self.filters {
-            let mode = match filter {
-                XdpFilter::All => MODE_ALL,
-                XdpFilter::NewTracked => MODE_NEW_TRACK,
-                XdpFilter::NewWithNftables => MODE_NEW_NFTABLES,
-            };
-            self.modes
-                .insert(ifindex, &mode, 0)
-                .with_context(|| format!("set XDP filter mode for ifindex {ifindex}"))?;
+    fn policies(&self) -> Result<BTreeMap<u32, Policy>> {
+        let mut policies = BTreeMap::new();
+        for (ifindex, name) in &self.interfaces {
+            let policy: &mut Policy = policies.entry(*ifindex).or_default();
+            for ((interface, list), filter) in &self.filters {
+                if interface != name {
+                    continue;
+                }
+                let lists = match filter {
+                    XdpFilter::All => &mut policy.all,
+                    XdpFilter::NewTracked => &mut policy.track,
+                    XdpFilter::NewWithNftables => &mut policy.nftables,
+                };
+                *lists |= self.lists.bit(list)?;
+            }
         }
-        let stale: Vec<_> = self
-            .modes
-            .keys()
-            .filter(|key| !matches!(key, Ok(ifindex) if self.filters.contains_key(ifindex)))
-            .collect::<Result<_, _>>()?;
-        for ifindex in stale {
-            self.modes
-                .remove(&ifindex)
-                .with_context(|| format!("remove XDP filter mode for ifindex {ifindex}"))?;
-        }
-        Ok(())
+        Ok(policies)
     }
 
     pub fn cleanup(mut self) -> Result<()> {
@@ -352,7 +200,7 @@ impl XdpManager {
     }
 
     pub fn cleanup_pinned(config: &XdpConfig) -> Result<()> {
-        validate_pinned_layout(config)?;
+        ebpf_lists::validate_pinned(LABEL, &config.pin_path)?;
         if link_dir(config).exists() {
             for entry in fs::read_dir(link_dir(config))? {
                 let path = entry?.path();
@@ -459,77 +307,11 @@ impl XdpManager {
         }
         Err(last.context("no XDP attachment mode succeeded")?.into())
     }
-
-    fn clear_slot(&mut self, slot: u32) -> Result<()> {
-        let v4_keys: Vec<_> = self.v4_mut(slot).keys().collect::<Result<_, _>>()?;
-        for key in v4_keys {
-            self.v4_mut(slot).remove(&key)?;
-        }
-        let v6_keys: Vec<_> = self.v6_mut(slot).keys().collect::<Result<_, _>>()?;
-        for key in v6_keys {
-            self.v6_mut(slot).remove(&key)?;
-        }
-        Ok(())
-    }
-
-    fn v4_mut(&mut self, slot: u32) -> &mut V4Trie {
-        if slot == 0 {
-            &mut self.ipv4_a
-        } else {
-            &mut self.ipv4_b
-        }
-    }
-
-    fn v6_mut(&mut self, slot: u32) -> &mut V6Trie {
-        if slot == 0 {
-            &mut self.ipv6_a
-        } else {
-            &mut self.ipv6_b
-        }
-    }
 }
 
-fn take_v4(ebpf: &mut Ebpf, name: &str) -> Result<V4Trie> {
-    Ok(ebpf
-        .take_map(name)
-        .with_context(|| format!("XDP object has no {name} map"))?
-        .try_into()?)
-}
-
-fn take_v6(ebpf: &mut Ebpf, name: &str) -> Result<V6Trie> {
-    Ok(ebpf
-        .take_map(name)
-        .with_context(|| format!("XDP object has no {name} map"))?
-        .try_into()?)
-}
-
-fn resolve_interfaces(names: BTreeSet<String>) -> Result<BTreeMap<u32, String>> {
-    let mut interfaces = BTreeMap::new();
-    for name in names {
-        if name.contains('/') || name == "." || name == ".." {
-            bail!("invalid interface name {name:?}");
-        }
-        let path = Path::new("/sys/class/net").join(&name).join("ifindex");
-        let ifindex: u32 = fs::read_to_string(&path)
-            .with_context(|| format!("XDP interface {name:?} does not exist"))?
-            .trim()
-            .parse()
-            .with_context(|| format!("read interface index from {}", path.display()))?;
-        if interfaces.insert(ifindex, name.clone()).is_some() {
-            bail!("multiple XDP interfaces resolved to ifindex {ifindex}");
-        }
-    }
-    Ok(interfaces)
-}
-
-fn filters_by_index(
-    interfaces: &BTreeMap<u32, String>,
-    named: &BTreeMap<String, XdpFilter>,
-) -> BTreeMap<u32, XdpFilter> {
-    interfaces
-        .iter()
-        .filter_map(|(ifindex, name)| Some((*ifindex, *named.get(name)?)))
-        .collect()
+/// The interfaces XDP rules cover.
+fn names(filters: &Filters) -> BTreeSet<&String> {
+    filters.keys().map(|(interface, _)| interface).collect()
 }
 
 fn open_owned_links(
@@ -572,46 +354,9 @@ fn unsupported_native(error: &aya::programs::ProgramError) -> bool {
     }
 }
 
-fn validate_pinned_layout(config: &XdpConfig) -> Result<()> {
-    let path = config.pin_path.join(CONTROL);
-    if !path.exists() {
-        bail!(
-            "no cidrwall XDP state exists at {}",
-            config.pin_path.display()
-        );
-    }
-    let map = MapData::from_pin(&path)?;
-    let control = Array::<_, Control>::try_from(aya::maps::Map::Array(map))?;
-    let state = control.get(&0, 0)?;
-    if state.layout_version != LAYOUT_VERSION || state.active_slot >= SLOT_COUNT {
-        bail!(
-            "refusing to clean an incompatible XDP layout at {}",
-            config.pin_path.display()
-        );
-    }
-    Ok(())
-}
-
 fn remove_map_pins(pin_path: &Path) -> Result<()> {
-    for name in MAP_NAMES {
-        let path = pin_path.join(name);
-        if path.exists() {
-            fs::remove_file(&path)
-                .with_context(|| format!("remove XDP map pin {}", path.display()))?;
-        }
-    }
-    for name in [LINKS, TRACKER_LINKS] {
-        let links = pin_path.join(name);
-        if links.exists() {
-            fs::remove_dir(&links)
-                .with_context(|| format!("remove XDP link directory {}", links.display()))?;
-        }
-    }
-    if pin_path.exists() {
-        fs::remove_dir(pin_path)
-            .with_context(|| format!("remove XDP pin directory {}", pin_path.display()))?;
-    }
-    Ok(())
+    let maps = [FLOWS, FLOW_EVENTS];
+    ebpf_lists::remove_pins(LABEL, pin_path, &maps, &[LINKS, TRACKER_LINKS])
 }
 
 fn link_dir(config: &XdpConfig) -> PathBuf {

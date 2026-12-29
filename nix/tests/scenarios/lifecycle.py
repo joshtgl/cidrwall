@@ -15,17 +15,17 @@ ipv6_max_entries = 1024
 allow_nftables_overlap = true
 cleanup_on_exit = CLEAN
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 """
 KEEP = ALL.replace("CLEAN", "false")
-NFT = '[[rules.input]]\nblocklist = "inbound"\ningress_zones = ["WAN"]\n'
+NFT = '[[rules.input]]\nlist = "inbound"\ningress_zones = ["WAN"]\n'
 FAST = "[runtime]\ndebounce_ms = 50\nreconcile_secs = 1\n"
 STATE = {
     "nftables": "nft list table inet cidrwall",
@@ -46,7 +46,7 @@ with subtest("lists reload, bad lists are rejected, and an empty list is valid")
     eventually(blocked, peer, ROUTER)
     # Out of order, overlapping, host bits set, not a CIDR.
     for bad in [["10.0.9.0/24", "10.0.8.0/24"], ["10.0.0.0/8", "10.1.0.0/16"], ["10.0.0.1/8"], ["nonsense"]]:
-        before = metric("cidrwall_apply_failures_total", backend="nftables", direction="inbound")
+        before = metric("cidrwall_apply_failures_total", backend="nftables", list="inbound")
         lists(inbound=[f"{ATTACKER}/32"] + bad if bad[0][0] == "n" else bad, outbound=[])
         router.wait_until_succeeds(
             f"curl -sf http://127.0.0.1:9737/metrics | grep 'apply_failures_total.*nftables.*inbound.* {before + 1}$'",
@@ -69,7 +69,7 @@ with subtest("debounce_ms merges a burst of updates"):
     wait_log("reason=filesystem change")
     eventually(blocked, peer, ROUTER)
     time.sleep(3.5)
-    assert log().count("staging blocklist: reason=filesystem change") == 1
+    assert log().count("staging list: reason=filesystem change") == 1
     lists()
 
 with subtest("reconcile_secs restores deleted nftables state"):
@@ -112,7 +112,7 @@ with subtest("enforcement continues while the daemon is down, and a new configur
     assert present() == set(STATE)
     cut_off()
     new = 'connections = "new"\n'
-    forward = '[[rules.forward]]\nblocklist = "inbound"\ningress_zones = ["WAN"]\negress_zones = ["LAN"]\n'
+    forward = '[[rules.forward]]\nlist = "inbound"\nmatch = "source"\ningress_zones = ["WAN"]\negress_zones = ["LAN"]\n'
     start(NFT + new + forward + new, NFT_READY)
     # Backends that are no longer configured keep their state until it is cleaned up.
     assert present() == set(STATE)

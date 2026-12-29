@@ -43,7 +43,7 @@
     after = [ "producer.service" ];
     readPaths = [ "/var/lib/producer" ];
     settings = {
-      files = {
+      lists = {
         inbound = "/var/lib/producer/inbound.txt";
         outbound = "/var/lib/producer/outbound.txt";
       };
@@ -54,7 +54,7 @@
         ipv6_max_entries = 1024;
         rules = [
           {
-            blocklist = "inbound";
+            list = "inbound";
             ingress_zones = [ "WAN" ];
             connections = "new";
             udp = "track";
@@ -66,7 +66,7 @@
         ipv6_max_entries = 1024;
         rules = [
           {
-            blocklist = "outbound";
+            list = "outbound";
             egress_zones = [ "WAN" ];
           }
         ];
@@ -84,7 +84,7 @@
     status = lib.mkForce { file = "/var/lib/status/cidrwall.json"; };
     rules.input = [
       {
-        blocklist = "inbound";
+        list = "inbound";
         ingress_zones = [ "WAN" ];
         connections = "new";
       }

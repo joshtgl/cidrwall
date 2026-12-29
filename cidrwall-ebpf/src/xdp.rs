@@ -2,16 +2,16 @@
 #![no_main]
 
 use aya_ebpf::{
-    Global,
-    bindings::{TC_ACT_UNSPEC, xdp_action},
+    EbpfContext, Global,
+    bindings::{__sk_buff, TC_ACT_UNSPEC, xdp_action},
     helpers::bpf_ktime_get_ns,
     macros::{classifier, map, xdp},
     maps::{Array, HashMap, LpmTrie, LruHashMap, PerCpuArray, PerCpuHashMap, lpm_trie::Key},
     programs::{TcContext, XdpContext},
 };
 use cidrwall_common::{
-    Control, Counters, DEFAULT_FLOW_ENTRIES, Family, FlowEvent, MAX_COUNTER_INTERFACES,
-    MAX_MODE_INTERFACES, MODE_ALL, MODE_NEW_NFTABLES, counter_index,
+    Control, Counters, DEFAULT_FLOW_ENTRIES, Family, Filter, FlowEvent, MAX_COUNTER_INTERFACES,
+    MAX_LISTS, MAX_POLICIES, Policy, PolicyKey, counter_index, first_list,
     packet::{FlowKey, Network, Packet, Travel, Verdict, flow_key, judge, network, transport},
 };
 
@@ -30,7 +30,10 @@ static COUNTERS: PerCpuHashMap<u32, Counters> = PerCpuHashMap::pinned(MAX_COUNTE
 #[map]
 static COUNTERS_UNKNOWN: PerCpuArray<Counters> = PerCpuArray::pinned(1, 0);
 #[map]
-static MODES: HashMap<u32, u32> = HashMap::pinned(MAX_MODE_INTERFACES, 0);
+static POLICY: HashMap<PolicyKey, Policy> = HashMap::pinned(MAX_POLICIES, 0);
+/// Drops by list, in the order of the lists' bits.
+#[map]
+static LIST_DROPS: PerCpuArray<Counters> = PerCpuArray::pinned(MAX_LISTS, 0);
 /// Flows our side opened to listed addresses, with the time either side last used them.
 #[map]
 static FLOWS: LruHashMap<FlowKey, u64> = LruHashMap::pinned(DEFAULT_FLOW_ENTRIES, 0);
@@ -47,14 +50,11 @@ const REFRESH_NS: u64 = 1_000_000_000;
 #[xdp]
 pub fn cidrwall(ctx: XdpContext) -> u32 {
     let ifindex = ctx.ingress_ifindex() as u32;
-    let (family, blocked) = classify(&ctx, ifindex);
-    record(
-        ifindex,
-        family,
-        blocked,
-        (ctx.data_end() - ctx.data()) as u64,
-    );
-    if blocked {
+    let (family, blocking) = classify(&ctx, ifindex);
+    let bytes = (ctx.data_end() - ctx.data()) as u64;
+    record(ifindex, family, blocking != 0, bytes);
+    if blocking != 0 {
+        record_list(blocking, family, bytes);
         xdp_action::XDP_DROP
     } else {
         xdp_action::XDP_PASS
@@ -75,33 +75,54 @@ fn record(ifindex: u32, family: Family, blocked: bool, bytes: u64) {
     }
 }
 
-fn classify(ctx: &XdpContext, ifindex: u32) -> (Family, bool) {
-    let frame = Frame(ctx);
-    let Some(network) = network(&frame) else {
-        return (Family::Other, false);
+fn record_list(lists: u8, family: Family, bytes: u64) {
+    let Some(counters) = LIST_DROPS.get_ptr_mut(first_list(lists)) else {
+        return;
     };
-    let (family, listed) = match network {
-        Network::Ipv4 { offset, .. } => (Family::Ipv4, listed_v4(frame.read(offset + 12))),
-        Network::Ipv6 { offset } => (Family::Ipv6, listed_v6(frame.read(offset + 8))),
-    };
-    if !listed {
-        return (family, false);
+    // SAFETY: per-CPU values are not written concurrently.
+    if let Some(counter) = unsafe { (*counters).slots.get_mut(counter_index(family, true)) } {
+        counter.packets += 1;
+        counter.bytes += bytes;
     }
-    // SAFETY: the daemon writes whole aligned values, and a stale one is a valid mode.
-    let mode = unsafe { MODES.get(&ifindex) }.map_or(MODE_ALL, |mode| *mode);
-    (
-        family,
-        mode == MODE_ALL || starts_connection(&frame, network, mode),
-    )
 }
 
-/// Whether a packet from a listed source must be dropped to keep it from opening a connection.
-fn starts_connection(frame: &Frame, network: Network, mode: u32) -> bool {
+/// The packet's family and the lists that drop it, or 0 to let it pass.
+fn classify(ctx: &XdpContext, ifindex: u32) -> (Family, u8) {
+    let frame = Frame(ctx);
+    let Some(network) = network(&frame) else {
+        return (Family::Other, 0);
+    };
+    let slot = slot();
+    let (family, listed) = match network {
+        Network::Ipv4 { offset, .. } => (Family::Ipv4, lists_v4(slot, frame.read(offset + 12))),
+        Network::Ipv6 { offset } => (Family::Ipv6, lists_v6(slot, frame.read(offset + 8))),
+    };
+    if listed == 0 {
+        return (family, 0);
+    }
+    let blocking = match filter(ifindex, slot, listed) {
+        Filter::None => 0,
+        Filter::All { lists } => lists,
+        Filter::New { lists, track } => starts_connection(&frame, network, lists, track),
+    };
+    (family, blocking)
+}
+
+fn filter(ifindex: u32, slot: u32, listed: u8) -> Filter {
+    // SAFETY: the daemon only writes policies of a slot no program reads yet, or replaces one
+    // with an equal value.
+    unsafe { POLICY.get(&PolicyKey { ifindex, slot }) }
+        .map_or(Policy::STRICTEST, |policy| *policy)
+        .filter(listed)
+}
+
+/// The lists that drop this packet to keep a listed source from opening a connection.
+fn starts_connection(frame: &Frame, network: Network, lists: u8, track: u8) -> u8 {
     let transport = transport(frame, network);
     match judge(frame, network, transport) {
-        Verdict::Drop => true,
-        Verdict::Pass => false,
-        Verdict::NeedsState if mode == MODE_NEW_NFTABLES => false,
+        Verdict::Drop => lists,
+        Verdict::Pass => 0,
+        Verdict::NeedsState if track == 0 => 0,
         Verdict::NeedsState => {
             let live = flow_key(frame, network, transport, Travel::In)
                 .is_some_and(|key| refresh(&key, now()));
@@ -110,7 +131,7 @@ fn starts_connection(frame: &Frame, network: Network, mode: u32) -> bool {
             } else {
                 FlowEvent::Unmatched
             });
-            !live
+            if live { 0 } else { track }
         }
     }
 }
@@ -120,22 +141,28 @@ fn starts_connection(frame: &Frame, network: Network, mode: u32) -> bool {
 /// Private for the reason given on `cidrwall_tc`.
 #[classifier]
 fn cidrwall_track(ctx: TcContext) -> i32 {
-    track(&Buffer(&ctx));
+    // SAFETY: the kernel passes classifiers a valid `__sk_buff` that outlives the program run.
+    let ifindex = unsafe { (*(ctx.as_ptr() as *const __sk_buff)).ifindex };
+    track(&Buffer(&ctx), ifindex);
     TC_ACT_UNSPEC
 }
 
-fn track(buffer: &Buffer) -> Option<()> {
+fn track(buffer: &Buffer, ifindex: u32) -> Option<()> {
     let network = network(buffer)?;
     let key = flow_key(buffer, network, transport(buffer, network), Travel::Out)?;
     let now = now();
     if refresh(&key, now) {
         return Some(());
     }
+    let slot = slot();
     let listed = match network {
-        Network::Ipv4 { offset, .. } => listed_v4(buffer.read(offset + 16)),
-        Network::Ipv6 { .. } => listed_v6(Some(key.remote)),
+        Network::Ipv4 { offset, .. } => lists_v4(slot, buffer.read(offset + 16)),
+        Network::Ipv6 { .. } => lists_v6(slot, Some(key.remote)),
     };
-    if listed {
+    if listed == 0 {
+        return None;
+    }
+    if let Filter::New { track: 1.., .. } = filter(ifindex, slot, listed) {
         count(if FLOWS.insert(&key, &now, 0).is_ok() {
             FlowEvent::Created
         } else {
@@ -179,28 +206,31 @@ fn slot() -> u32 {
     CONTROL.get(0).map_or(0, |value| value.active_slot)
 }
 
-fn listed_v4(address: Option<[u8; 4]>) -> bool {
+/// The lists that contain an address.
+fn lists_v4(slot: u32, address: Option<[u8; 4]>) -> u8 {
     let Some(address) = address else {
-        return false;
+        return 0;
     };
     let key = Key::new(32, address);
-    if slot() == 0 {
-        IPV4_A.get(&key).is_some()
+    let lists = if slot == 0 {
+        IPV4_A.get(&key)
     } else {
-        IPV4_B.get(&key).is_some()
-    }
+        IPV4_B.get(&key)
+    };
+    lists.map_or(0, |lists| *lists)
 }
 
-fn listed_v6(address: Option<[u8; 16]>) -> bool {
+fn lists_v6(slot: u32, address: Option<[u8; 16]>) -> u8 {
     let Some(address) = address else {
-        return false;
+        return 0;
     };
     let key = Key::new(128, address);
-    if slot() == 0 {
-        IPV6_A.get(&key).is_some()
+    let lists = if slot == 0 {
+        IPV6_A.get(&key)
     } else {
-        IPV6_B.get(&key).is_some()
-    }
+        IPV6_B.get(&key)
+    };
+    lists.map_or(0, |lists| *lists)
 }
 
 struct Frame<'a>(&'a XdpContext);

@@ -26,6 +26,7 @@ use std::{
 
 const NFT_MSG_GETFLOWTABLE: u16 = 23;
 const NFT_MSG_GETTABLE: u16 = 1;
+const NFT_MSG_GETCHAIN: u16 = 4;
 const NFT_MSG_GETSET: u16 = 10;
 const NFT_MSG_GETOBJ: u16 = 19;
 const NFT_OBJECT_COUNTER: u32 = 1;
@@ -274,8 +275,8 @@ impl Expression for NamedCounter {
     }
 }
 
-/// Creates a named counter object. Without `NLM_F_EXCL` an existing counter is left untouched,
-/// so adding it in every transaction that references it is safe and preserves its value.
+/// Creates or deletes a named counter object. Without `NLM_F_EXCL` an existing counter is left
+/// untouched, so adding it in every transaction that references it is safe and preserves its value.
 pub(super) struct CounterObject<'table> {
     table: &'table Table,
     name: CString,
@@ -290,11 +291,14 @@ impl<'table> CounterObject<'table> {
     }
 }
 
-// SAFETY: serialization writes one bounded object-create message and all borrowed objects outlive
-// it.
+// SAFETY: serialization writes one bounded object message and all borrowed objects outlive it.
 #[allow(clippy::multiple_unsafe_ops_per_block)]
 unsafe impl NlMsg for CounterObject<'_> {
-    unsafe fn write(&self, buffer: *mut c_void, seq: u32, _msg_type: MsgType) {
+    unsafe fn write(&self, buffer: *mut c_void, seq: u32, msg_type: MsgType) {
+        let (kind, flags) = match msg_type {
+            MsgType::Add => (libc::NFT_MSG_NEWOBJ, libc::NLM_F_CREATE | libc::NLM_F_ACK),
+            MsgType::Del => (libc::NFT_MSG_DELOBJ, libc::NLM_F_ACK),
+        };
         // SAFETY: allocation has no preconditions and is checked before use.
         let object = unsafe { sys::nftnl_obj_alloc() };
         if object.is_null() {
@@ -315,13 +319,15 @@ unsafe impl NlMsg for CounterObject<'_> {
             );
             sys::nftnl_obj_set_str(object, sys::NFTNL_OBJ_NAME as u16, self.name.as_ptr());
             sys::nftnl_obj_set_u32(object, sys::NFTNL_OBJ_TYPE as u16, NFT_OBJECT_COUNTER);
-            sys::nftnl_obj_set_u64(object, sys::NFTNL_OBJ_CTR_PKTS as u16, 0);
-            sys::nftnl_obj_set_u64(object, sys::NFTNL_OBJ_CTR_BYTES as u16, 0);
+            if matches!(msg_type, MsgType::Add) {
+                sys::nftnl_obj_set_u64(object, sys::NFTNL_OBJ_CTR_PKTS as u16, 0);
+                sys::nftnl_obj_set_u64(object, sys::NFTNL_OBJ_CTR_BYTES as u16, 0);
+            }
             let header = sys::nftnl_nlmsg_build_hdr(
                 buffer.cast::<c_char>(),
-                libc::NFT_MSG_NEWOBJ as u16,
+                kind as u16,
                 ProtoFamily::Inet as u16,
-                (libc::NLM_F_CREATE | libc::NLM_F_ACK) as u16,
+                flags as u16,
                 seq,
             );
             sys::nftnl_obj_nlmsg_build_payload(header, object);
@@ -548,6 +554,52 @@ impl TableInfo {
         Ok(unsafe { CStr::from_ptr(value) }
             .to_string_lossy()
             .into_owned())
+    }
+}
+
+struct FreeChain;
+// SAFETY: `nftnl_chain_free` matches pointers returned by `nftnl_chain_alloc`.
+unsafe impl Deallocator<sys::nftnl_chain> for FreeChain {
+    unsafe fn deallocate(&mut self, pointer: NonNull<sys::nftnl_chain>) {
+        // SAFETY: guaranteed by the Deallocator contract.
+        unsafe { sys::nftnl_chain_free(pointer.as_ptr()) };
+    }
+}
+
+pub(super) struct ChainInfo(OwnedPtr<sys::nftnl_chain, FreeChain>);
+impl ChainInfo {
+    pub(super) fn parse(message: &libc::nlmsghdr) -> io::Result<Self> {
+        // SAFETY: allocation has no preconditions.
+        let pointer = unsafe { sys::nftnl_chain_alloc() };
+        // SAFETY: a non-null pointer is uniquely owned and paired with FreeChain.
+        let pointer = unsafe { OwnedPtr::from_alloc(pointer, FreeChain, "chain") }?;
+        let value = Self(pointer);
+        // SAFETY: the netlink message and destination chain are live and bounded.
+        if unsafe { sys::nftnl_chain_nlmsg_parse(message, value.0.pointer().as_ptr()) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(value)
+    }
+    fn string(&self, attribute: u32, label: &'static str) -> io::Result<String> {
+        // SAFETY: the parsed chain remains live for this borrowed attribute lookup.
+        let value =
+            unsafe { sys::nftnl_chain_get_str(self.0.pointer().as_ptr(), attribute as u16) };
+        if value.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("chain has no {label}"),
+            ));
+        }
+        // SAFETY: libnftnl returns a NUL-terminated string owned by the live chain.
+        Ok(unsafe { CStr::from_ptr(value) }
+            .to_string_lossy()
+            .into_owned())
+    }
+    pub(super) fn table(&self) -> io::Result<String> {
+        self.string(sys::NFTNL_CHAIN_TABLE, "table")
+    }
+    pub(super) fn name(&self) -> io::Result<String> {
+        self.string(sys::NFTNL_CHAIN_NAME, "name")
     }
 }
 
@@ -802,6 +854,9 @@ impl NetlinkRequest {
 
     pub(super) fn table_dump(seq: u32) -> io::Result<Self> {
         Self::dump(NFT_MSG_GETTABLE, seq)
+    }
+    pub(super) fn chain_dump(seq: u32) -> io::Result<Self> {
+        Self::dump(NFT_MSG_GETCHAIN, seq)
     }
     pub(super) fn set_dump(seq: u32) -> io::Result<Self> {
         Self::dump(NFT_MSG_GETSET, seq)
@@ -1784,6 +1839,34 @@ mod tests {
                 bytes: 0,
             }
         );
+    }
+
+    #[test]
+    fn counter_object_deletion_names_the_object() {
+        let table = Table::new(c"roundtrip", ProtoFamily::Inet);
+        let object = CounterObject::new(c"old_source_ipv4_drops", &table);
+        let message = serialize(&object, MsgType::Del, 78);
+        let message_header = header(message.as_bytes());
+        assert_eq!(
+            message_header.nlmsg_type,
+            nft_message_type(libc::NFT_MSG_DELOBJ as u16)
+        );
+        assert_eq!(
+            message_header.nlmsg_flags,
+            (libc::NLM_F_REQUEST | libc::NLM_F_ACK) as u16
+        );
+        let parsed = CounterInfo::parse(message_header).unwrap().unwrap();
+        assert_eq!(parsed.name, "old_source_ipv4_drops");
+    }
+
+    #[test]
+    fn chain_info_round_trips_through_libnftnl() {
+        let table = Table::new(c"roundtrip", ProtoFamily::Inet);
+        let chain = Chain::new(c"hostile_source", &table);
+        let message = serialize(&chain, MsgType::Add, 79);
+        let parsed = ChainInfo::parse(header(message.as_bytes())).unwrap();
+        assert_eq!(parsed.table().unwrap(), "roundtrip");
+        assert_eq!(parsed.name().unwrap(), "hostile_source");
     }
 
     #[test]

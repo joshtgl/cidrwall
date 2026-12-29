@@ -9,7 +9,7 @@ ipv4_max_entries = 4096
 ipv6_max_entries = 4096
 {settings}
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 {rule}
 """
@@ -19,11 +19,12 @@ TRACK = 'connections = "new"\nudp = "track"'
 HANDOFF = 'connections = "new"\nudp = "nftables"'
 NFT_NEW = """
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 [[rules.forward]]
-blocklist = "inbound"
+list = "inbound"
+match = "source"
 ingress_zones = ["WAN"]
 egress_zones = ["LAN"]
 connections = "new"
@@ -59,7 +60,7 @@ with subtest("VLAN-tagged packets are filtered on the parent interface"):
 with subtest("udp = nftables hands UDP to conntrack"):
     start(xdp(rule=HANDOFF) + NFT_NEW + METRICS, XDP_READY)
     one_way()
-    assert metric("cidrwall_packets_total", backend="nftables", direction="inbound", family="ipv4", verdict="drop") > 0
+    assert metric("cidrwall_list_dropped_packets_total", backend="nftables", list="inbound", family="ipv4") > 0
     links = router.succeed("ls /sys/fs/bpf/cidrwall")
     assert "track-links" not in links or not router.succeed("ls /sys/fs/bpf/cidrwall/track-links").strip()
     cleanup()
@@ -120,7 +121,7 @@ with subtest("a list larger than the map is refused and the active one kept"):
     cleanup("xdp")
 
 with subtest("mode = auto attaches natively or falls back"):
-    start(xdp(mode="auto", settings="populate_batch_elements = 1"), XDP_READY)
+    start(xdp(mode="auto"), XDP_READY)
     attached = router.succeed("ip -d link show eth1")
     assert "xdp" in attached, attached
     print("auto mode chose", "native" if "xdpgeneric" not in attached else "generic")

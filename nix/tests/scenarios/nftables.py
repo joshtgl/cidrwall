@@ -4,11 +4,12 @@ boot()
 def rules(connections="all"):
     return f"""
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "{connections}"
 [[rules.forward]]
-blocklist = "inbound"
+list = "inbound"
+match = "source"
 ingress_zones = ["WAN"]
 egress_zones = ["LAN"]
 connections = "{connections}"
@@ -17,10 +18,11 @@ connections = "{connections}"
 
 OUTBOUND = """
 [[rules.output]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 [[rules.forward]]
-blocklist = "outbound"
+list = "outbound"
+match = "destination"
 ingress_zones = ["LAN"]
 egress_zones = ["WAN"]
 """
@@ -34,11 +36,11 @@ with subtest("connections = new lets our side talk to a listed address"):
     one_way()
 
 with subtest("each chain filters only its own traffic"):
-    start('[[rules.input]]\nblocklist = "inbound"\ningress_zones = ["WAN"]\n', NFT_READY)
+    start('[[rules.input]]\nlist = "inbound"\ningress_zones = ["WAN"]\n', NFT_READY)
     blocked(attacker, ROUTER)
     reaches(attacker, CLIENT)
     start(
-        '[[rules.forward]]\nblocklist = "inbound"\ningress_zones = ["WAN"]\negress_zones = ["LAN"]\n',
+        '[[rules.forward]]\nlist = "inbound"\nmatch = "source"\ningress_zones = ["WAN"]\negress_zones = ["LAN"]\n',
         NFT_READY,
     )
     reaches(attacker, ROUTER)
@@ -72,8 +74,8 @@ populate_batch_elements = 3
     )
     table = router.succeed("nft list table inet custom-table")
     assert "priority 7;" in table or "priority filter + 7;" in table, table[:2000]
-    assert metric("cidrwall_source_cidrs", backend="nftables", direction="inbound") == 2002
-    router.succeed("nft get element inet custom-table $(nft list sets inet | grep -o 'in_v4_g[0-9a-f]*' | tail -1) '{ 100.71.207.1 }'")
+    assert metric("cidrwall_source_cidrs", backend="nftables", list="inbound") == 2002
+    router.succeed("nft get element inet custom-table $(nft list sets inet | grep -o 'inbound_v4_g[0-9a-f]*' | tail -1) '{ 100.71.207.1 }'")
     blocked(attacker, ROUTER)
     router.fail("nft list table inet cidrwall")
     lists()
@@ -96,6 +98,6 @@ with subtest("a flowtable on a protected interface is refused unless allowed"):
 with subtest("a local zone matches every interface"):
     cleanup("nftables")
     lists(inbound=[f"{CLIENT}/32", f"{ATTACKER}/32"])
-    start('[[rules.input]]\nblocklist = "inbound"\ningress_zones = ["LOCAL"]\n', NFT_READY)
+    start('[[rules.input]]\nlist = "inbound"\ningress_zones = ["LOCAL"]\n', NFT_READY)
     blocked(attacker, ROUTER)
     blocked(client, "10.0.0.1")

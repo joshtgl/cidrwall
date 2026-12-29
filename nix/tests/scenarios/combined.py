@@ -19,7 +19,7 @@ ipv4_max_entries = 1024
 ipv6_max_entries = 1024
 OVERLAP
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 """
 TRACK = XDP + 'connections = "new"\nudp = "track"\n'
@@ -29,13 +29,13 @@ ipv4_max_entries = 1024
 ipv6_max_entries = 1024
 OVERLAP
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 """
 
 
-def nft(chain, blocklist, zones, extra=""):
-    return f'[[rules.{chain}]]\nblocklist = "{blocklist}"\n{zones}\n{extra}\n'
+def nft(chain, name, zones, extra=""):
+    return f'[[rules.{chain}]]\nlist = "{name}"\n{zones}\n{extra}\n'
 
 
 NFT_IN = nft("input", "inbound", 'ingress_zones = ["WAN"]')
@@ -104,14 +104,14 @@ with subtest("overlapping backends are refused unless allowed"):
     cleanup()
 
 with subtest("all three backends enforce and reload independently"):
-    lan = nft("forward", "inbound", 'ingress_zones = ["LAN"]\negress_zones = ["WAN"]')
+    lan = nft("forward", "inbound", 'match = "source"\ningress_zones = ["LAN"]\negress_zones = ["WAN"]')
     lists(inbound=[f"{CLIENT}/32", f"{ATTACKER}/32"], outbound=[f"{PEER}/32"])
     start(plain(XDP + TC) + lan + METRICS + "[runtime]\ndebounce_ms = 50\n", TC_READY)
     blocked(attacker, ROUTER)
     blocked(router, PEER)
     blocked(client, PEER)
     for backend in ["xdp", "nftables"]:
-        assert metric("cidrwall_last_apply_ok", backend=backend, direction="inbound") == 1
+        assert metric("cidrwall_last_apply_ok", backend=backend) == 1
     # One update reaches both backends that use the inbound list, and leaves outbound alone.
     lists(inbound=[], outbound=[f"{PEER}/32"])
     eventually(reaches, attacker, ROUTER)

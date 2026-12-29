@@ -173,7 +173,8 @@ let
       lib.nameValuePair "${name}-${suffix}" (scenario name (arguments // { inherit kernel; }))
     ) kernels;
 in
-onEveryKernel "nftables" { }
+onEveryKernel "lists" { }
+// onEveryKernel "nftables" { }
 // onEveryKernel "xdp" { }
 // onEveryKernel "tc" { }
 // onEveryKernel "combined" {

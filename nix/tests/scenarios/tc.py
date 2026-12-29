@@ -6,10 +6,9 @@ def tc(settings=""):
 [tc]
 ipv4_max_entries = 1024
 ipv6_max_entries = 1024
-populate_batch_elements = 2
 {settings}
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 """
 
@@ -39,7 +38,7 @@ with subtest("attach_order places the program before or after others"):
     # Flow tracking from an XDP rule is a second, independent TCX program on the interface.
     both = """
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 udp = "track"

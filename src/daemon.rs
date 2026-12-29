@@ -2,11 +2,10 @@
 use crate::tc::TcManager;
 use crate::{
     blocklist,
-    config::{Config, Direction, open_blocklist},
+    config::{Config, ListName, open_list},
     metrics::{self, Engine, Metrics},
     netlink::{
-        ActiveGenerations, Backend, BackendError, DirectionGeneration, Health, LayoutStatus,
-        apply_stats,
+        ActiveGenerations, Backend, BackendError, Health, LayoutStatus, ListGeneration, apply_stats,
     },
     rules::{RenderedRule, render},
     status,
@@ -16,8 +15,8 @@ use crate::{config::XdpFilter, xdp::XdpManager};
 use anyhow::{Context, Result, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
-    collections::{BTreeSet, HashMap},
-    path::Path,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -62,7 +61,9 @@ impl<B: Backend> Daemon<B> {
             check_flowtables(&config, &mut backend, &protected)?;
         }
         #[cfg(feature = "tc")]
-        let tc_protected = config.resolve_tc_interfaces(&zones)?;
+        let tc_lists = config.resolve_tc_lists(&zones)?;
+        #[cfg(feature = "tc")]
+        let tc_protected: BTreeSet<_> = tc_lists.keys().cloned().collect();
         #[cfg(feature = "tc")]
         if !tc_protected.is_empty() {
             check_tc_flowtables(&config, &mut backend, &tc_protected)?;
@@ -73,7 +74,7 @@ impl<B: Backend> Daemon<B> {
         let xdp_tracked: BTreeSet<_> = xdp_filters
             .iter()
             .filter(|(_, filter)| **filter == XdpFilter::NewTracked)
-            .map(|(interface, _)| interface.clone())
+            .map(|((interface, _), _)| interface.clone())
             .collect();
         #[cfg(feature = "xdp")]
         check_tracked_flowtables(&config, &mut backend, &xdp_tracked)?;
@@ -91,35 +92,32 @@ impl<B: Backend> Daemon<B> {
         let tc = if config.tc.rules.is_empty() {
             None
         } else {
-            Some(TcManager::new(&config, tc_protected.clone())?)
+            Some(TcManager::new(&config, tc_lists)?)
         };
         #[cfg(not(feature = "tc"))]
         if !config.tc.rules.is_empty() {
             bail!("TC rules were configured, but this cidrwall build has no TC support");
         }
         let metrics = Metrics::default();
-        for direction in [Direction::Inbound, Direction::Outbound] {
-            if config.uses_nftables(direction) {
-                metrics.configure(Engine::Nftables, direction);
-                metrics.set_nft_interfaces(
-                    direction,
-                    rules
-                        .iter()
-                        .filter(|rule| rule.direction == direction)
-                        .flat_map(|rule| rule.ingress.iter().chain(rule.egress.iter()))
-                        .cloned()
-                        .collect(),
-                );
-            }
+        for list in config.nftables_lists() {
+            metrics.configure_nftables(
+                &list,
+                rules
+                    .iter()
+                    .filter(|rule| rule.list == list)
+                    .flat_map(|rule| rule.ingress.iter().chain(rule.egress.iter()))
+                    .cloned()
+                    .collect(),
+            );
         }
         #[cfg(feature = "xdp")]
         if let Some(xdp) = &xdp {
-            metrics.configure(Engine::Xdp, Direction::Inbound);
+            metrics.configure_ebpf(Engine::Xdp, config.xdp_lists());
             metrics.set_interfaces(Engine::Xdp, xdp.interfaces().clone());
         }
         #[cfg(feature = "tc")]
         if let Some(tc) = &tc {
-            metrics.configure(Engine::Tc, Direction::Outbound);
+            metrics.configure_ebpf(Engine::Tc, config.tc_lists());
             metrics.set_interfaces(Engine::Tc, tc.interfaces().clone());
         }
         Ok(Self {
@@ -196,29 +194,37 @@ impl<B: Backend> Daemon<B> {
             match self.backend.layout_status(&self.config)? {
                 LayoutStatus::Absent => self.backend.bootstrap(&self.config, &self.rules)?,
                 LayoutStatus::Current => {}
+                LayoutStatus::Previous => {
+                    log::warn!(
+                        "converting table inet {} from an earlier version; its rules stay in force until the lists are loaded",
+                        self.config.nftables.table
+                    );
+                    // Without rules this only adds what is missing beside the old objects.
+                    self.backend.bootstrap(&self.config, &[])?;
+                }
                 LayoutStatus::Incompatible => bail!(
                     "table inet {} uses an unsupported pre-generation layout; remove it before starting cidrwall",
                     self.config.nftables.table
                 ),
             }
             self.nft_started = true;
-            self.replace_both("startup")
-                .context("startup could not activate and verify configured blocklists")?;
+            self.replace_all("startup")
+                .context("startup could not activate and verify the configured lists")?;
         }
         #[cfg(feature = "xdp")]
         if let Some(xdp) = &mut self.xdp {
             self.xdp_started = true;
             let stats = xdp
                 .reload(&self.config, "startup")
-                .context("startup could not activate the XDP blocklist")?;
-            record_ebpf(&self.metrics, Engine::Xdp, Direction::Inbound, stats);
+                .context("startup could not activate the XDP lists")?;
+            self.metrics.applied_ebpf(Engine::Xdp, stats);
         }
         #[cfg(feature = "tc")]
         if let Some(tc) = &mut self.tc {
             let stats = tc
                 .reload(&self.config, "startup")
-                .context("startup could not activate the TC blocklist")?;
-            record_ebpf(&self.metrics, Engine::Tc, Direction::Outbound, stats);
+                .context("startup could not activate the TC lists")?;
+            self.metrics.applied_ebpf(Engine::Tc, stats);
             tc.activate()
                 .context("startup could not attach the TCX egress program")?;
             self.tc_started = true;
@@ -226,17 +232,12 @@ impl<B: Backend> Daemon<B> {
         Ok(())
     }
 
-    fn stage(&mut self, direction: Direction, reason: &str) -> Result<DirectionGeneration> {
-        let path = self
-            .config
-            .blocklist_path(direction)
-            .with_context(|| format!("{} blocklist is not configured", direction.name()))?
-            .to_path_buf();
-        let reader = open_blocklist(&path)?;
-        let mut stage = self.backend.begin_stage(&self.config, direction)?;
+    fn stage(&mut self, list: &ListName, reason: &str) -> Result<ListGeneration> {
+        let path = self.config.list_path(list)?.to_path_buf();
+        let reader = open_list(&path)?;
+        let mut stage = self.backend.begin_stage(&self.config, list)?;
         log::info!(
-            "staging blocklist: reason={reason} direction={} path={} ipv4_set={} ipv6_set={}",
-            direction_name(direction),
+            "staging list: reason={reason} list={list} path={} ipv4_set={} ipv6_set={}",
             path.display(),
             stage.ipv4_set,
             stage.ipv6_set
@@ -254,8 +255,7 @@ impl<B: Backend> Daemon<B> {
         match result {
             Ok(stats) => {
                 log::info!(
-                    "staged blocklist: reason={reason} direction={} path={} source_cidrs={} set_elements={} boundary_elements={} ipv4_set_elements={} ipv4_boundary_elements={} ipv6_set_elements={} ipv6_boundary_elements={} ipv4_set={} ipv6_set={}",
-                    direction_name(direction),
+                    "staged list: reason={reason} list={list} path={} source_cidrs={} set_elements={} boundary_elements={} ipv4_set_elements={} ipv4_boundary_elements={} ipv6_set_elements={} ipv6_boundary_elements={} ipv4_set={} ipv6_set={}",
                     path.display(),
                     stats.cidrs,
                     stats.ipv4_intervals + stats.ipv6_intervals,
@@ -279,145 +279,85 @@ impl<B: Backend> Daemon<B> {
         }
     }
 
-    fn replace_both(&mut self, reason: &str) -> Result<()> {
-        let directions: Vec<_> = [Direction::Inbound, Direction::Outbound]
-            .into_iter()
-            .filter(|direction| self.config.uses_nftables(*direction))
-            .collect();
+    fn replace_all(&mut self, reason: &str) -> Result<()> {
+        let lists = self.config.nftables_lists();
         if self.active.is_some() {
-            log::info!("sequential blocklist replacement triggered: reason={reason}");
-            for direction in directions {
-                self.reload_nft_for(direction, reason)?;
+            log::info!("sequential list replacement triggered: reason={reason}");
+            for list in &lists {
+                self.reload_nft_for(list, reason)?;
             }
             let active = self
                 .active
                 .clone()
                 .context("replacement did not retain active state")?;
             self.verify_candidate(&active, None, reason)?;
-            log::info!(
-                "sequential blocklist replacement complete: reason={reason} inbound_ipv4_set={} inbound_ipv6_set={} outbound_ipv4_set={} outbound_ipv6_set={}",
-                active
-                    .inbound
-                    .as_ref()
-                    .map_or("disabled", |value| value.ipv4_set.as_str()),
-                active
-                    .inbound
-                    .as_ref()
-                    .map_or("disabled", |value| value.ipv6_set.as_str()),
-                active
-                    .outbound
-                    .as_ref()
-                    .map_or("disabled", |value| value.ipv4_set.as_str()),
-                active
-                    .outbound
-                    .as_ref()
-                    .map_or("disabled", |value| value.ipv6_set.as_str()),
-            );
+            log::info!("sequential list replacement complete: reason={reason}");
             return Ok(());
         }
 
         let mut candidate = ActiveGenerations::default();
-        for direction in directions {
-            match self.stage(direction, reason) {
-                Ok(stage) => candidate.set(direction, stage),
+        for list in &lists {
+            match self.stage(list, reason) {
+                Ok(stage) => candidate.set(stage),
                 Err(error) => {
-                    for stage in candidate.iter() {
-                        if let Err(cleanup) = self.backend.discard(&self.config, stage) {
-                            log::error!("failed to discard staging sets: {cleanup}");
-                        }
-                    }
+                    self.discard_all(&candidate);
                     return Err(error);
                 }
             }
         }
         if let Err(error) = self.verify_candidate(&candidate, None, reason) {
-            for stage in candidate.iter() {
-                if let Err(cleanup) = self.backend.discard(&self.config, stage) {
-                    log::error!("failed to discard unhealthy staging sets: {cleanup}");
-                }
-            }
+            self.discard_all(&candidate);
             return Err(error);
         }
         if let Err(error) = self
             .backend
             .activate_initial(&self.config, &self.rules, &candidate)
         {
-            for stage in candidate.iter() {
-                if let Err(cleanup) = self.backend.discard(&self.config, stage) {
-                    log::error!("failed to discard unactivated staging sets: {cleanup}");
-                }
-            }
+            self.discard_all(&candidate);
             return Err(error.into());
         }
-        self.active = Some(candidate.clone());
         for generation in candidate.iter() {
-            record_nft(&self.metrics, generation);
+            self.metrics.applied_nftables(generation);
+            log_activation(generation, reason);
         }
-        match self.backend.cleanup_obsolete(&self.config, &candidate) {
-            Ok(()) => log::info!(
-                "obsolete generation cleanup complete: reason={reason} direction=combined"
-            ),
-            Err(error) => log::error!("obsolete generation cleanup deferred: {error}"),
-        }
-        log::info!(
-            "activated blocklist generations: reason={reason} inbound_ipv4_set={} inbound_ipv4_boundary_elements={} inbound_ipv6_set={} inbound_ipv6_boundary_elements={} outbound_ipv4_set={} outbound_ipv4_boundary_elements={} outbound_ipv6_set={} outbound_ipv6_boundary_elements={}",
-            candidate
-                .inbound
-                .as_ref()
-                .map_or("disabled", |value| value.ipv4_set.as_str()),
-            candidate
-                .inbound
-                .as_ref()
-                .map_or(0, |value| value.ipv4_boundaries),
-            candidate
-                .inbound
-                .as_ref()
-                .map_or("disabled", |value| value.ipv6_set.as_str()),
-            candidate
-                .inbound
-                .as_ref()
-                .map_or(0, |value| value.ipv6_boundaries),
-            candidate
-                .outbound
-                .as_ref()
-                .map_or("disabled", |value| value.ipv4_set.as_str()),
-            candidate
-                .outbound
-                .as_ref()
-                .map_or(0, |value| value.ipv4_boundaries),
-            candidate
-                .outbound
-                .as_ref()
-                .map_or("disabled", |value| value.ipv6_set.as_str()),
-            candidate
-                .outbound
-                .as_ref()
-                .map_or(0, |value| value.ipv6_boundaries),
-        );
+        self.active = Some(candidate);
+        self.cleanup_obsolete(reason);
+        // Tests and operators wait for this line: every nftables rule is now in force.
+        log::info!("activated all nftables lists: reason={reason}");
         Ok(())
     }
 
-    pub fn reload(&mut self, direction: Direction) -> Result<()> {
-        self.reload_backends(direction, "requested reload")
+    fn discard_all(&mut self, stages: &ActiveGenerations) {
+        for stage in stages.iter() {
+            if let Err(error) = self.backend.discard(&self.config, stage) {
+                log::error!("failed to discard staging sets: {error}");
+            }
+        }
     }
 
-    fn reload_nft_for(&mut self, direction: Direction, reason: &str) -> Result<()> {
-        if !self.config.uses_nftables(direction) {
-            bail!(
-                "{} blocklist is not configured or referenced",
-                direction.name()
-            );
+    fn cleanup_obsolete(&mut self, reason: &str) {
+        let Some(active) = &self.active else { return };
+        match self
+            .backend
+            .cleanup_obsolete(&self.config, &self.rules, active)
+        {
+            Ok(()) => log::info!("obsolete generation cleanup complete: reason={reason}"),
+            Err(error) => log::error!("obsolete generation cleanup deferred: {error}"),
         }
+    }
+
+    pub fn reload(&mut self, list: &ListName) -> Result<()> {
+        self.reload_backends(&[list.clone()].into(), "requested reload")
+    }
+
+    fn reload_nft_for(&mut self, list: &ListName, reason: &str) -> Result<()> {
         let Some(mut candidate) = self.active.clone() else {
-            return self.replace_both(reason);
+            return self.replace_all(reason);
         };
-        log::info!(
-            "blocklist reload triggered: reason={reason} direction={}",
-            direction_name(direction)
-        );
-        let stage = self.stage(direction, reason)?;
-        candidate.set(direction, stage.clone());
-        if let Err(error) = self.verify_candidate(&candidate, Some(direction), reason) {
+        log::info!("list reload triggered: reason={reason} list={list}");
+        let stage = self.stage(list, reason)?;
+        candidate.set(stage.clone());
+        if let Err(error) = self.verify_candidate(&candidate, Some(list), reason) {
             if let Err(cleanup) = self.backend.discard(&self.config, &stage) {
                 log::error!("failed to discard unhealthy staging sets: {cleanup}");
             }
@@ -425,64 +365,41 @@ impl<B: Backend> Daemon<B> {
         }
         if let Err(error) = self
             .backend
-            .activate_direction(&self.config, direction, &stage)
+            .activate_list(&self.config, &self.rules, &stage)
         {
             if let Err(cleanup) = self.backend.discard(&self.config, &stage) {
                 log::error!("failed to discard unactivated staging sets: {cleanup}");
             }
             return Err(error.into());
         }
-        self.active = Some(candidate.clone());
-        record_nft(&self.metrics, &stage);
-        match self.backend.cleanup_obsolete(&self.config, &candidate) {
-            Ok(()) => log::info!(
-                "obsolete generation cleanup complete: reason={reason} direction={}",
-                direction_name(direction)
-            ),
-            Err(error) => log::error!("obsolete generation cleanup deferred: {error}"),
-        }
-        let generation = candidate
-            .get(direction)
-            .context("activated direction is missing from candidate")?;
-        log::info!(
-            "activated blocklist generation: reason={reason} direction={} ipv4_set={} ipv4_set_elements={} ipv4_boundary_elements={} ipv6_set={} ipv6_set_elements={} ipv6_boundary_elements={}",
-            direction_name(direction),
-            generation.ipv4_set,
-            generation.ipv4_intervals,
-            generation.ipv4_boundaries,
-            generation.ipv6_set,
-            generation.ipv6_intervals,
-            generation.ipv6_boundaries
-        );
+        self.active = Some(candidate);
+        self.metrics.applied_nftables(&stage);
+        self.cleanup_obsolete(reason);
+        log_activation(&stage, reason);
         Ok(())
     }
 
+    /// Check the sets in `candidate`. When one list is `replaced`, damage to others is left for
+    /// their own reload.
     fn verify_candidate(
         &mut self,
         candidate: &ActiveGenerations,
-        replaced: Option<Direction>,
+        replaced: Option<&ListName>,
         reason: &str,
     ) -> Result<()> {
         let health = self.backend.health(&self.config, candidate)?;
-        let candidate_is_healthy = match replaced {
-            None => health == Health::Healthy,
-            Some(Direction::Inbound) => {
-                matches!(health, Health::Healthy | Health::OutboundDamaged)
-            }
-            Some(Direction::Outbound) => {
-                matches!(health, Health::Healthy | Health::InboundDamaged)
-            }
+        let healthy = match (&health, replaced) {
+            (Health::Healthy, _) => true,
+            (Health::Damaged(lists), Some(replaced)) => !lists.contains(replaced),
+            _ => false,
         };
-        if !candidate_is_healthy {
+        let list = replaced.map_or("all", ListName::as_str);
+        if !healthy {
             bail!(
-                "staged {} blocklist failed immediate health verification: health={health:?} candidate={candidate:?}",
-                replaced.map(direction_name).unwrap_or("combined"),
+                "staged lists failed immediate health verification: list={list} health={health:?} candidate={candidate:?}"
             );
         }
-        log::info!(
-            "staged blocklist health verified: reason={reason} direction={} health={health:?}",
-            replaced.map(direction_name).unwrap_or("combined")
-        );
+        log::info!("staged list health verified: reason={reason} list={list} health={health:?}");
         Ok(())
     }
 
@@ -492,18 +409,14 @@ impl<B: Backend> Daemon<B> {
             let _ = tx.send(event);
         })?;
         let mut watched = BTreeSet::new();
-        for parent in [Direction::Inbound, Direction::Outbound]
-            .into_iter()
-            .filter(|direction| self.config.uses(*direction))
-            .filter_map(|direction| self.config.blocklist_path(direction))
-            .filter_map(Path::parent)
-        {
+        for list in self.config.used_lists() {
+            let path = self.config.list_path(&list)?;
+            let parent = path
+                .parent()
+                .with_context(|| format!("list {list} must name a file"))?;
             if watched.insert(parent.to_path_buf()) {
                 watcher.watch(parent, RecursiveMode::NonRecursive)?;
             }
-        }
-        if watched.is_empty() {
-            bail!("blocklist files must have parent directories")
         }
         Ok((watcher, rx))
     }
@@ -513,17 +426,22 @@ impl<B: Backend> Daemon<B> {
         for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
             signal_hook::flag::register(signal, Arc::clone(&stopping))?;
         }
-        let mut pending: HashMap<Direction, Instant> = HashMap::new();
+        let mut files = Vec::new();
+        for list in self.config.used_lists() {
+            files.push((self.config.list_path(&list)?.to_path_buf(), list));
+        }
+        // All changed lists share one deadline. A tool that rewrites several files then causes
+        // one rebuild of the merged eBPF maps instead of one for each file.
+        let mut pending = BTreeSet::new();
+        let mut deadline = Instant::now();
         let mut next_reconcile = Instant::now() + self.config.reconcile();
         while !stopping.load(Ordering::Relaxed) {
             match events.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(event)) => {
-                    for direction in classify_event(
-                        &event,
-                        self.config.blocklist_path(Direction::Inbound),
-                        self.config.blocklist_path(Direction::Outbound),
-                    ) {
-                        pending.insert(direction, Instant::now() + self.config.debounce());
+                    let changed = changed_lists(&event, &files);
+                    if !changed.is_empty() {
+                        pending.extend(changed);
+                        deadline = Instant::now() + self.config.debounce();
                     }
                 }
                 Ok(Err(error)) => log::error!("filesystem watcher error: {error}"),
@@ -531,17 +449,10 @@ impl<B: Backend> Daemon<B> {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
-            let due: Vec<_> = pending
-                .iter()
-                .filter_map(|(direction, deadline)| (*deadline <= now).then_some(*direction))
-                .collect();
-            for direction in due {
-                pending.remove(&direction);
-                if let Err(error) = self.reload_backends(direction, "filesystem change") {
-                    log::error!(
-                        "{:?} replacement rejected; active sets retained: {error:#}",
-                        direction
-                    );
+            if !pending.is_empty() && deadline <= now {
+                let due = std::mem::take(&mut pending);
+                if let Err(error) = self.reload_backends(&due, "filesystem change") {
+                    log::error!("list reload rejected; the active lists are retained: {error:#}");
                 }
             }
             if now >= next_reconcile {
@@ -596,74 +507,60 @@ impl<B: Backend> Daemon<B> {
         {
             errors.push(error.context("TC reconciliation failed"));
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.remove(0))
-        }
+        combine(errors)
     }
 
-    fn reload_backends(&mut self, direction: Direction, reason: &str) -> Result<()> {
-        if !self.config.uses(direction) {
-            bail!(
-                "{} blocklist is not configured or referenced",
-                direction.name()
-            );
-        }
+    fn reload_backends(&mut self, lists: &BTreeSet<ListName>, reason: &str) -> Result<()> {
         let mut errors = Vec::new();
-        if self.config.uses_nftables(direction)
-            && let Err(error) = self.reload_nft_for(direction, reason)
-        {
-            self.metrics.apply_failed(Engine::Nftables, direction);
-            errors.push(error);
+        for list in self.config.nftables_lists().intersection(lists) {
+            if let Err(error) = self.reload_nft_for(list, reason) {
+                self.metrics.apply_failed(Engine::Nftables, Some(list));
+                errors.push(error);
+            }
         }
         #[cfg(feature = "xdp")]
-        if direction == Direction::Inbound
-            && let Some(xdp) = &mut self.xdp
+        if let Some(xdp) = &mut self.xdp
+            && !self.config.xdp_lists().is_disjoint(lists)
         {
             match xdp.reload(&self.config, reason) {
-                Ok(stats) => record_ebpf(&self.metrics, Engine::Xdp, direction, stats),
+                Ok(stats) => self.metrics.applied_ebpf(Engine::Xdp, stats),
                 Err(error) => {
-                    self.metrics.apply_failed(Engine::Xdp, direction);
+                    self.metrics.apply_failed(Engine::Xdp, None);
                     errors.push(error);
                 }
             }
         }
         #[cfg(feature = "tc")]
-        if direction == Direction::Outbound
-            && let Some(tc) = &mut self.tc
+        if let Some(tc) = &mut self.tc
+            && !self.config.tc_lists().is_disjoint(lists)
         {
             match tc.reload(&self.config, reason) {
-                Ok(stats) => record_ebpf(&self.metrics, Engine::Tc, direction, stats),
+                Ok(stats) => self.metrics.applied_ebpf(Engine::Tc, stats),
                 Err(error) => {
-                    self.metrics.apply_failed(Engine::Tc, direction);
+                    self.metrics.apply_failed(Engine::Tc, None);
                     errors.push(error);
                 }
             }
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.remove(0))
-        }
+        combine(errors)
     }
 
     fn reconcile_nft(&mut self) -> Result<()> {
         let Some(active) = self.active.clone() else {
-            log::warn!("reconciliation found no active generation; repopulating both blocklists");
-            return self.replace_both("periodic reconciliation found no active generation");
+            log::warn!("reconciliation found no active generation; repopulating every list");
+            return self.replace_all("periodic reconciliation found no active generation");
         };
         match self.backend.layout_status(&self.config)? {
             LayoutStatus::Absent => {
                 log::warn!(
-                    "reconciliation found table inet {} absent; repopulating both blocklists",
+                    "reconciliation found table inet {} absent; repopulating every list",
                     self.config.nftables.table
                 );
                 self.backend.bootstrap(&self.config, &self.rules)?;
                 self.active = None;
-                return self.replace_both("periodic reconciliation found table absent");
+                return self.replace_all("periodic reconciliation found table absent");
             }
-            LayoutStatus::Incompatible => bail!(
+            LayoutStatus::Previous | LayoutStatus::Incompatible => bail!(
                 "table inet {} lost its generation-layout marker; refusing to modify an unversioned table",
                 self.config.nftables.table
             ),
@@ -677,58 +574,45 @@ impl<B: Backend> Daemon<B> {
                     "reconciliation complete: generation sets healthy; rules_refreshed=true sets_repopulated=false active={active:?}"
                 );
             }
-            Health::InboundDamaged => self.reload_nft_for(
-                Direction::Inbound,
-                "periodic reconciliation found inbound set damage",
-            )?,
-            Health::OutboundDamaged => self.reload_nft_for(
-                Direction::Outbound,
-                "periodic reconciliation found outbound set damage",
-            )?,
+            Health::Damaged(lists) => {
+                for list in &lists {
+                    self.reload_nft_for(list, "periodic reconciliation found set damage")?;
+                }
+            }
             Health::LayoutDamaged => {
                 log::warn!(
-                    "reconciliation found multiple missing or mismatched sets; repopulating both blocklists"
+                    "reconciliation found the table's layout damaged; repopulating every list"
                 );
-                self.replace_both("periodic reconciliation found layout damage")?;
+                self.replace_all("periodic reconciliation found layout damage")?;
             }
         }
         Ok(())
     }
 }
 
-fn record_nft(metrics: &Metrics, generation: &DirectionGeneration) {
-    metrics.applied(
-        Engine::Nftables,
-        generation.direction,
+fn log_activation(generation: &ListGeneration, reason: &str) {
+    log::info!(
+        "activated nftables list: reason={reason} list={} ipv4_set={} ipv4_set_elements={} ipv4_boundary_elements={} ipv6_set={} ipv6_set_elements={} ipv6_boundary_elements={}",
+        generation.list,
+        generation.ipv4_set,
         generation.ipv4_intervals,
+        generation.ipv4_boundaries,
+        generation.ipv6_set,
         generation.ipv6_intervals,
-        generation.source_cidrs,
-        None,
+        generation.ipv6_boundaries
     );
 }
 
-#[cfg(any(feature = "xdp", feature = "tc"))]
-fn record_ebpf(
-    metrics: &Metrics,
-    engine: Engine,
-    direction: Direction,
-    stats: crate::metrics::ApplyStats,
-) {
-    metrics.applied(
-        engine,
-        direction,
-        stats.ipv4_prefixes,
-        stats.ipv6_prefixes,
-        stats.source_cidrs,
-        Some(stats.slot),
-    );
-}
-
-fn direction_name(direction: Direction) -> &'static str {
-    match direction {
-        Direction::Inbound => "inbound",
-        Direction::Outbound => "outbound",
+/// The first error, naming the others so none is lost.
+fn combine(errors: Vec<anyhow::Error>) -> Result<()> {
+    let mut errors = errors.into_iter();
+    let Some(first) = errors.next() else {
+        return Ok(());
+    };
+    for other in errors {
+        log::error!("also failed: {other:#}");
     }
+    Err(first)
 }
 
 fn check_flowtables<B: Backend>(
@@ -783,24 +667,16 @@ fn check_tc_flowtables<B: Backend>(
     Ok(())
 }
 
-pub fn classify_event(
-    event: &Event,
-    inbound: Option<&Path>,
-    outbound: Option<&Path>,
-) -> BTreeSet<Direction> {
-    let mut found = BTreeSet::new();
+/// The lists whose files an event touched.
+fn changed_lists(event: &Event, files: &[(PathBuf, ListName)]) -> BTreeSet<ListName> {
     if matches!(event.kind, notify::EventKind::Access(_)) {
-        return found;
+        return BTreeSet::new();
     }
-    for path in &event.paths {
-        if inbound.is_some_and(|target| same_target(path, target)) {
-            found.insert(Direction::Inbound);
-        }
-        if outbound.is_some_and(|target| same_target(path, target)) {
-            found.insert(Direction::Outbound);
-        }
-    }
-    found
+    files
+        .iter()
+        .filter(|(file, _)| event.paths.iter().any(|path| same_target(path, file)))
+        .map(|(_, list)| list.clone())
+        .collect()
 }
 
 fn same_target(event_path: &Path, target: &Path) -> bool {
@@ -826,9 +702,10 @@ mod tests {
         Config {
             files: Files {
                 zones: Some(root.join("zones.json")),
-                inbound: Some(root.join("inbound.txt")),
-                outbound: Some(root.join("outbound.txt")),
             },
+            lists: ["inbound", "outbound"]
+                .map(|list| (name(list), root.join(format!("{list}.txt"))))
+                .into(),
             zones: None,
             nftables: Nftables::default(),
             xdp: Xdp::default(),
@@ -838,14 +715,16 @@ mod tests {
             status: Default::default(),
             rules: Rules {
                 input: vec![RuleMapping {
-                    blocklist: Direction::Inbound,
+                    list: name("inbound"),
+                    address: None,
                     ingress_zones: vec!["WAN".into()],
                     egress_zones: vec![],
                     connections: Default::default(),
                 }],
                 forward: vec![],
                 output: vec![RuleMapping {
-                    blocklist: Direction::Outbound,
+                    list: name("outbound"),
+                    address: None,
                     ingress_zones: vec![],
                     egress_zones: vec![],
                     connections: Default::default(),
@@ -854,28 +733,47 @@ mod tests {
         }
     }
 
-    fn path(config: &Config, direction: Direction) -> &Path {
-        config.blocklist_path(direction).unwrap()
+    fn name(value: &str) -> ListName {
+        value.parse().unwrap()
+    }
+
+    fn path<'a>(config: &'a Config, list: &str) -> &'a Path {
+        config.list_path(&name(list)).unwrap()
+    }
+
+    fn changed(kind: EventKind, paths: &[&str]) -> Vec<String> {
+        let event = Event {
+            kind,
+            paths: paths.iter().map(PathBuf::from).collect(),
+            attrs: Default::default(),
+        };
+        // Two names may share a file.
+        let files = [
+            ("a", "/lists/a.txt"),
+            ("b", "/lists/b.txt"),
+            ("c", "/lists/a.txt"),
+        ]
+        .map(|(list, path)| (PathBuf::from(path), name(list)));
+        changed_lists(&event, &files)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
     }
 
     #[test]
-    fn recognizes_atomic_rename_destination() {
-        let event = Event {
-            kind: EventKind::Modify(ModifyKind::Name(RenameMode::Both)),
-            paths: vec![
-                PathBuf::from("/lists/.inbound.tmp"),
-                PathBuf::from("/lists/inbound.txt"),
-            ],
-            attrs: Default::default(),
-        };
-        assert!(
-            classify_event(
-                &event,
-                Some(Path::new("/lists/inbound.txt")),
-                Some(Path::new("/lists/outbound.txt"))
-            )
-            .contains(&Direction::Inbound)
+    fn events_name_the_lists_they_changed() {
+        let rename = EventKind::Modify(ModifyKind::Name(RenameMode::Both));
+        let write = EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+        let read = EventKind::Access(notify::event::AccessKind::Close(
+            notify::event::AccessMode::Read,
+        ));
+        assert_eq!(
+            changed(rename, &["/lists/.a.tmp", "/lists/a.txt"]),
+            ["a", "c"]
         );
+        assert_eq!(changed(write, &["/lists/b.txt"]), ["b"]);
+        assert!(changed(write, &["/lists/other.txt"]).is_empty());
+        assert!(changed(read, &["/lists/a.txt"]).is_empty());
     }
 
     #[cfg(feature = "tc")]
@@ -902,61 +800,30 @@ mod tests {
     }
 
     #[test]
-    fn ignores_file_access_events() {
-        let event = Event {
-            kind: EventKind::Access(notify::event::AccessKind::Close(
-                notify::event::AccessMode::Read,
-            )),
-            paths: vec![PathBuf::from("/lists/inbound.txt")],
-            attrs: Default::default(),
-        };
-        assert!(
-            classify_event(
-                &event,
-                Some(Path::new("/lists/inbound.txt")),
-                Some(Path::new("/lists/outbound.txt"))
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
-    fn ignores_events_for_an_unconfigured_direction() {
-        let event = Event {
-            kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
-            paths: vec![PathBuf::from("/lists/outbound.txt")],
-            attrs: Default::default(),
-        };
-
-        assert!(classify_event(&event, Some(Path::new("/lists/inbound.txt")), None,).is_empty());
-    }
-
-    #[test]
-    fn stages_only_referenced_directions() {
+    fn stages_only_referenced_lists() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(root.path());
-        cfg.files.outbound = None;
+        cfg.lists.remove(&name("outbound"));
         cfg.rules.output.clear();
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
         cfg.validate(false).unwrap();
 
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
 
         let active = daemon.active.as_ref().unwrap();
-        assert!(active.inbound.is_some());
-        assert!(active.outbound.is_none());
+        assert!(active.get(&name("inbound")).is_some());
+        assert!(active.get(&name("outbound")).is_none());
         assert_eq!(daemon.backend.generation, 1);
-        assert!(daemon.reload(Direction::Outbound).is_err());
     }
 
     #[test]
-    fn accepts_an_explicitly_empty_blocklist() {
+    fn accepts_an_explicitly_empty_list() {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(root.path());
-        cfg.files.outbound = None;
+        cfg.lists.remove(&name("outbound"));
         cfg.rules.output.clear();
-        fs::write(path(&cfg, Direction::Inbound), "# intentionally empty\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "# intentionally empty\n").unwrap();
 
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
@@ -964,7 +831,7 @@ mod tests {
         let inbound = daemon
             .active
             .as_ref()
-            .and_then(|active| active.inbound.as_ref())
+            .and_then(|active| active.get(&name("inbound")))
             .unwrap();
         assert_eq!(inbound.ipv4_intervals, 0);
         assert_eq!(inbound.ipv6_intervals, 0);
@@ -975,14 +842,14 @@ mod tests {
     fn failed_activation_does_not_advance_active_generation() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let old = daemon.active.clone();
-        fs::write(path(&daemon.config, Direction::Inbound), "192.0.2.0/24\n").unwrap();
+        fs::write(path(&daemon.config, "inbound"), "192.0.2.0/24\n").unwrap();
         daemon.backend.fail_next = true;
-        assert!(daemon.reload(Direction::Inbound).is_err());
+        assert!(daemon.reload(&name("inbound")).is_err());
         assert_eq!(daemon.active, old);
     }
 
@@ -991,18 +858,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut cfg = config(root.path());
         cfg.nftables.populate_batch_elements = 2;
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/32\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/128\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/32\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/128\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let old = daemon.active.clone();
         let chunks_before = daemon.backend.chunks.len();
         fs::write(
-            path(&daemon.config, Direction::Inbound),
+            path(&daemon.config, "inbound"),
             "10.0.0.2/32\n10.0.0.4/32\nnot-a-cidr\n",
         )
         .unwrap();
-        assert!(daemon.reload(Direction::Inbound).is_err());
+        assert!(daemon.reload(&name("inbound")).is_err());
         assert_eq!(daemon.active, old);
         assert!(daemon.backend.chunks.len() > chunks_before);
         assert!(daemon.backend.chunks.iter().all(|count| *count <= 2));
@@ -1012,8 +879,8 @@ mod tests {
     fn incompatible_layout_fails_without_bootstrapping() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let backend = MemoryBackend {
             layout: Some(LayoutStatus::Incompatible),
             ..Default::default()
@@ -1029,8 +896,8 @@ mod tests {
     fn healthy_reconciliation_refreshes_rules_without_repopulating_sets() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let active = daemon.active.clone();
@@ -1049,29 +916,30 @@ mod tests {
     fn damaged_inbound_reconciliation_repopulates_only_inbound_sets() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let old = daemon.active.clone().unwrap();
         let generation = daemon.backend.generation;
-        daemon.backend.health_sequence = VecDeque::from([Health::InboundDamaged, Health::Healthy]);
+        daemon.backend.health_sequence =
+            VecDeque::from([Health::Damaged([name("inbound")].into()), Health::Healthy]);
 
         daemon.reconcile().unwrap();
 
         let active = daemon.active.as_ref().unwrap();
-        assert_ne!(active.inbound, old.inbound);
-        assert_eq!(active.outbound, old.outbound);
+        assert_ne!(active.get(&name("inbound")), old.get(&name("inbound")));
+        assert_eq!(active.get(&name("outbound")), old.get(&name("outbound")));
         assert_eq!(daemon.backend.generation, generation + 1);
         assert_eq!(daemon.backend.repairs, 0);
     }
 
     #[test]
-    fn layout_damage_replaces_and_cleans_directions_sequentially() {
+    fn layout_damage_replaces_and_cleans_lists_sequentially() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let old = daemon.active.clone().unwrap();
@@ -1079,7 +947,7 @@ mod tests {
         daemon.backend.cleanups.clear();
         daemon.backend.health_sequence = VecDeque::from([
             Health::LayoutDamaged,
-            Health::OutboundDamaged,
+            Health::Damaged([name("outbound")].into()),
             Health::Healthy,
             Health::Healthy,
         ]);
@@ -1087,15 +955,21 @@ mod tests {
         daemon.reconcile().unwrap();
 
         let active = daemon.active.as_ref().unwrap();
-        assert_ne!(active.inbound, old.inbound);
-        assert_ne!(active.outbound, old.outbound);
+        assert_ne!(active.get(&name("inbound")), old.get(&name("inbound")));
+        assert_ne!(active.get(&name("outbound")), old.get(&name("outbound")));
         assert_eq!(
             daemon.backend.activations,
-            [Direction::Inbound, Direction::Outbound]
+            [name("inbound"), name("outbound")]
         );
         assert_eq!(daemon.backend.cleanups.len(), 2);
-        assert_ne!(daemon.backend.cleanups[0].inbound, old.inbound);
-        assert_eq!(daemon.backend.cleanups[0].outbound, old.outbound);
+        assert_ne!(
+            daemon.backend.cleanups[0].get(&name("inbound")),
+            old.get(&name("inbound"))
+        );
+        assert_eq!(
+            daemon.backend.cleanups[0].get(&name("outbound")),
+            old.get(&name("outbound"))
+        );
         assert_eq!(daemon.backend.cleanups[1], *active);
     }
 
@@ -1103,14 +977,14 @@ mod tests {
     fn immediate_health_failure_rejects_staged_generation() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let mut daemon = Daemon::new(cfg, MemoryBackend::default()).unwrap();
         daemon.initial_load().unwrap();
         let old = daemon.active.clone();
-        daemon.backend.health = Some(Health::InboundDamaged);
+        daemon.backend.health = Some(Health::Damaged([name("inbound")].into()));
 
-        let error = daemon.reload(Direction::Inbound).unwrap_err().to_string();
+        let error = daemon.reload(&name("inbound")).unwrap_err().to_string();
 
         assert!(error.contains("failed immediate health verification"));
         assert_eq!(daemon.active, old);
@@ -1120,17 +994,17 @@ mod tests {
     fn unhealthy_startup_returns_error_without_activating_generation() {
         let root = tempfile::tempdir().unwrap();
         let cfg = config(root.path());
-        fs::write(path(&cfg, Direction::Inbound), "10.0.0.0/8\n").unwrap();
-        fs::write(path(&cfg, Direction::Outbound), "2001:db8::/32\n").unwrap();
+        fs::write(path(&cfg, "inbound"), "10.0.0.0/8\n").unwrap();
+        fs::write(path(&cfg, "outbound"), "2001:db8::/32\n").unwrap();
         let backend = MemoryBackend {
-            health: Some(Health::InboundDamaged),
+            health: Some(Health::Damaged([name("inbound")].into())),
             ..Default::default()
         };
         let mut daemon = Daemon::new(cfg, backend).unwrap();
 
         let error = daemon.initial_load().unwrap_err().to_string();
 
-        assert!(error.contains("startup could not activate and verify configured blocklists"));
+        assert!(error.contains("startup could not activate and verify the configured lists"));
         assert!(daemon.active.is_none());
         assert!(daemon.backend.active.is_none());
     }

@@ -24,17 +24,17 @@ pin_path = "/sys/fs/bpf/PINS-tc"
 ipv4_max_entries = 64
 ipv6_max_entries = 64
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 udp = "track"
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 "#;
 const CONFIG_NFT: &str = r#"
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 "#;
@@ -96,7 +96,7 @@ impl Setup {
     /// Start cidrwall with these extra `docker run` arguments and nothing else.
     fn start(&self, rules: &str, privileges: &[&str], ready: &str) {
         let config = format!(
-            "[files]\ninbound = \"/data/in.txt\"\noutbound = \"/data/out.txt\"\n\
+            "[lists]\ninbound = \"/data/in.txt\"\noutbound = \"/data/out.txt\"\n\
              [zones]\nWAN = [\"eth0\"]\n[runtime]\ndebounce_ms = 50\n{}",
             rules.replace("PINS", &self.name)
         );
@@ -155,7 +155,7 @@ impl Setup {
 #[ignore = "requires Docker and an image"]
 fn nftables_needs_only_net_admin() {
     let setup = Setup::new("nft");
-    let ready = "activated blocklist generations: reason=startup";
+    let ready = "activated all nftables lists: reason=startup";
     setup.start(CONFIG_NFT, &["--cap-add", "NET_ADMIN"], ready);
     setup.assert_filters_and_reloads();
 }

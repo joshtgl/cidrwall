@@ -1,11 +1,16 @@
-use crate::zones::{Chain, ResolvedRule, Zones};
+use crate::{
+    rules::AddressField,
+    zones::{Chain, ResolvedRule, Zones},
+};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
+    str::FromStr,
     time::Duration,
 };
 
@@ -20,10 +25,15 @@ pub struct Cli {
     pub config: PathBuf,
     #[arg(long, env = "CIDRWALL_ZONES")]
     pub zones: Option<PathBuf>,
-    #[arg(long, env = "CIDRWALL_INBOUND")]
-    pub inbound: Option<PathBuf>,
-    #[arg(long, env = "CIDRWALL_OUTBOUND")]
-    pub outbound: Option<PathBuf>,
+    /// Set a list's file, adding to or replacing `[lists]`. Repeat or comma-separate for several.
+    #[arg(
+        long,
+        env = "CIDRWALL_LIST",
+        value_name = "NAME=PATH",
+        value_parser = parse_list,
+        value_delimiter = ','
+    )]
+    pub list: Vec<(ListName, PathBuf)>,
     #[arg(long, env = "CIDRWALL_TABLE")]
     pub table: Option<String>,
     #[arg(long, env = "CIDRWALL_PRIORITY")]
@@ -53,6 +63,14 @@ pub struct Cli {
     pub cleanup: Option<CleanupTarget>,
 }
 
+fn parse_list(value: &str) -> Result<(ListName, PathBuf)> {
+    let (name, path) = value.split_once('=').context("expected NAME=PATH")?;
+    if path.is_empty() {
+        bail!("expected a path after {name}=")
+    }
+    Ok((name.parse()?, path.into()))
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum CleanupTarget {
     Xdp,
@@ -66,6 +84,9 @@ pub enum CleanupTarget {
 pub struct Config {
     #[serde(default)]
     pub files: Files,
+    /// List files by name. Rules refer to the names.
+    #[serde(default)]
+    pub lists: BTreeMap<ListName, PathBuf>,
     #[serde(default)]
     pub zones: Option<Zones>,
     #[serde(default)]
@@ -89,10 +110,51 @@ pub struct Config {
 pub struct Files {
     #[serde(default)]
     pub zones: Option<PathBuf>,
-    #[serde(default)]
-    pub inbound: Option<PathBuf>,
-    #[serde(default)]
-    pub outbound: Option<PathBuf>,
+}
+
+/// A list's name. It becomes part of nftables object names, so it is limited to what `nft`
+/// accepts there.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(try_from = "String")]
+pub struct ListName(String);
+
+const MAX_LIST_NAME: usize = 32;
+
+impl ListName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ListName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for ListName {
+    type Error = anyhow::Error;
+
+    fn try_from(name: String) -> Result<Self> {
+        let valid = |byte: u8| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-');
+        if name.len() > MAX_LIST_NAME
+            || !name.starts_with(|first: char| first.is_ascii_lowercase())
+            || !name.bytes().all(valid)
+        {
+            bail!(
+                "invalid list name {name:?}: use 1 to {MAX_LIST_NAME} of a-z, 0-9, _ and -, starting with a letter"
+            )
+        }
+        Ok(Self(name))
+    }
+}
+
+impl FromStr for ListName {
+    type Err = anyhow::Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        name.to_owned().try_into()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -125,7 +187,6 @@ pub struct Xdp {
     pub pin_path: PathBuf,
     pub ipv4_max_entries: u32,
     pub ipv6_max_entries: u32,
-    pub populate_batch_elements: u32,
     pub allow_nftables_overlap: bool,
     /// Capacity of the flow table used by rules with `udp = "track"`.
     pub flow_max_entries: u32,
@@ -142,7 +203,6 @@ impl Default for Xdp {
             pin_path: "/sys/fs/bpf/cidrwall".into(),
             ipv4_max_entries: 5_000_000,
             ipv6_max_entries: 5_000_000,
-            populate_batch_elements: 2_000,
             allow_nftables_overlap: false,
             flow_max_entries: 65_536,
             flow_timeout_secs: 180,
@@ -165,7 +225,7 @@ pub enum XdpMode {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct XdpRule {
-    pub blocklist: Direction,
+    pub list: ListName,
     pub ingress_zones: Vec<String>,
     #[serde(default)]
     pub connections: Connections,
@@ -210,7 +270,7 @@ pub enum UdpFilter {
     Nftables,
 }
 
-/// The filter an XDP rule applies to an interface.
+/// The filter an XDP rule applies to one list's addresses on an interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum XdpFilter {
     All,
@@ -235,7 +295,6 @@ pub struct Tc {
     pub pin_path: PathBuf,
     pub ipv4_max_entries: u32,
     pub ipv6_max_entries: u32,
-    pub populate_batch_elements: u32,
     pub attach_order: TcAttachOrder,
     pub allow_nftables_overlap: bool,
     pub allow_hardware_flowtable_bypass: bool,
@@ -249,7 +308,6 @@ impl Default for Tc {
             pin_path: "/sys/fs/bpf/cidrwall-tc".into(),
             ipv4_max_entries: 5_000_000,
             ipv6_max_entries: 5_000_000,
-            populate_batch_elements: 2_000,
             attach_order: TcAttachOrder::First,
             allow_nftables_overlap: false,
             allow_hardware_flowtable_bypass: false,
@@ -270,7 +328,7 @@ pub enum TcAttachOrder {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TcRule {
-    pub blocklist: Direction,
+    pub list: ListName,
     pub egress_zones: Vec<String>,
 }
 
@@ -338,7 +396,10 @@ pub struct Rules {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuleMapping {
-    pub blocklist: Direction,
+    pub list: ListName,
+    /// Which address to look up. `input` defaults to the source and `output` to the destination.
+    #[serde(default, rename = "match")]
+    pub address: Option<AddressField>,
     #[serde(default)]
     pub ingress_zones: Vec<String>,
     #[serde(default)]
@@ -347,31 +408,21 @@ pub struct RuleMapping {
     pub connections: Connections,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(rename_all = "lowercase")]
-pub enum Direction {
-    Inbound,
-    Outbound,
-}
-
+/// Lists that XDP or TC can tell apart, which is the number of bits in a map value.
+const MAX_EBPF_LISTS: usize = 8;
 const MAX_FLOW_TIMEOUT_SECS: u64 = 86_400;
 
 impl Config {
     pub fn load(cli: &Cli) -> Result<Self> {
         let text = std::fs::read_to_string(&cli.config)
             .with_context(|| format!("read {}", cli.config.display()))?;
-        let mut value: Self =
-            toml::from_str(&text).with_context(|| format!("parse {}", cli.config.display()))?;
+        let mut value =
+            Self::parse(&text).with_context(|| format!("parse {}", cli.config.display()))?;
         if let Some(v) = &cli.zones {
             value.files.zones = Some(v.clone());
             value.zones = None;
         }
-        if let Some(v) = &cli.inbound {
-            value.files.inbound = Some(v.clone());
-        }
-        if let Some(v) = &cli.outbound {
-            value.files.outbound = Some(v.clone());
-        }
+        value.lists.extend(cli.list.iter().cloned());
         if let Some(v) = &cli.table {
             value.nftables.table = v.clone();
         }
@@ -398,6 +449,22 @@ impl Config {
         }
         value.validate(cli.cleanup.is_some())?;
         Ok(value)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).map_err(|error| {
+            let old = ["blocklist", "inbound", "outbound"]
+                .iter()
+                .any(|key| error.message().contains(&format!("unknown field `{key}`")));
+            let error = anyhow::Error::from(error);
+            if old {
+                error.context(
+                    "this configuration predates named lists: define each file under [lists] and use list = \"name\" in rules (see \"Upgrading\" in the README)",
+                )
+            } else {
+                error
+            }
+        })
     }
 
     pub fn validate(&self, cleanup: bool) -> Result<()> {
@@ -439,11 +506,8 @@ impl Config {
         if self.status.interval_secs == 0 {
             bail!("status.interval_secs must be non-zero")
         }
-        if self.xdp.ipv4_max_entries == 0
-            || self.xdp.ipv6_max_entries == 0
-            || self.xdp.populate_batch_elements == 0
-        {
-            bail!("XDP map capacities and population size must be non-zero")
+        if self.xdp.ipv4_max_entries == 0 || self.xdp.ipv6_max_entries == 0 {
+            bail!("XDP map capacities must be non-zero")
         }
         if self.xdp.flow_max_entries == 0 {
             bail!("xdp.flow_max_entries must be non-zero")
@@ -455,11 +519,8 @@ impl Config {
         if self.xdp.pin_path.as_os_str().is_empty() || !self.xdp.pin_path.is_absolute() {
             bail!("xdp.pin_path must be an absolute path")
         }
-        if self.tc.ipv4_max_entries == 0
-            || self.tc.ipv6_max_entries == 0
-            || self.tc.populate_batch_elements == 0
-        {
-            bail!("TC map capacities and population size must be non-zero")
+        if self.tc.ipv4_max_entries == 0 || self.tc.ipv6_max_entries == 0 {
+            bail!("TC map capacities must be non-zero")
         }
         if self.tc.pin_path.as_os_str().is_empty() || !self.tc.pin_path.is_absolute() {
             bail!("tc.pin_path must be an absolute path")
@@ -479,40 +540,29 @@ impl Config {
             bail!("at least one rule mapping is required")
         }
         for rule in &self.xdp.rules {
-            if rule.blocklist != Direction::Inbound {
-                bail!("XDP rules only support the inbound blocklist")
-            }
             if rule.ingress_zones.is_empty() {
                 bail!("XDP rules require at least one ingress zone")
             }
             rule.filter()?;
         }
-        if self
-            .rules
-            .input
-            .iter()
-            .chain(&self.rules.forward)
-            .chain(&self.rules.output)
-            .any(|rule| {
-                rule.connections == Connections::New && rule.blocklist != Direction::Inbound
-            })
-        {
-            bail!("connections = \"new\" is only valid with the inbound blocklist")
-        }
         for rule in &self.tc.rules {
-            if rule.blocklist != Direction::Outbound {
-                bail!("TC rules only support the outbound blocklist")
-            }
             if rule.egress_zones.is_empty() {
                 bail!("TC rules require at least one egress zone")
             }
         }
-        for direction in [Direction::Inbound, Direction::Outbound] {
-            if self.uses(direction) && self.blocklist_path(direction).is_none() {
+        for list in self.used_lists() {
+            let path = self.lists.get(&list).with_context(|| {
+                format!("a rule uses list {list}, which [lists] does not define")
+            })?;
+            if path.file_name().is_none() {
+                bail!("lists.{list} must name a file")
+            }
+        }
+        for (backend, lists) in [("XDP", self.xdp_lists()), ("TC", self.tc_lists())] {
+            if lists.len() > MAX_EBPF_LISTS {
                 bail!(
-                    "[files].{} is required because a rule references the {} blocklist",
-                    direction.name(),
-                    direction.name()
+                    "{backend} rules use {} lists; the limit is {MAX_EBPF_LISTS}",
+                    lists.len()
                 )
             }
         }
@@ -524,40 +574,18 @@ impl Config {
             _ => {}
         }
         let zones = self.load_zones()?;
-        self.validate_xdp_overlap(&zones)?;
-        let tc_interfaces = self.resolve_tc_interfaces(&zones)?;
-        if !self.tc.rules.is_empty() && tc_interfaces.is_empty() {
-            bail!("TC rules must resolve to at least one egress interface")
-        }
-        if !self.tc.allow_nftables_overlap && !tc_interfaces.is_empty() {
-            for rule in self.resolve_rules(&zones)? {
-                if rule.blocklist != Direction::Outbound
-                    || !matches!(
-                        rule.chain,
-                        crate::zones::Chain::Output | crate::zones::Chain::Forward
-                    )
-                {
-                    continue;
-                }
-                if rule.egress.is_empty()
-                    || rule.egress.iter().any(|name| tc_interfaces.contains(name))
-                {
-                    bail!(
-                        "TC and nftables outbound rules overlap on a resolved egress interface; set tc.allow_nftables_overlap = true to allow this"
-                    )
-                }
-            }
-        }
-        Ok(())
+        let rules = self.resolve_rules(&zones)?;
+        self.validate_xdp_overlap(&zones, &rules)?;
+        self.validate_tc_overlap(&zones, &rules)
     }
 
-    /// Check every interface that both XDP and nftables filter with the inbound blocklist.
-    fn validate_xdp_overlap(&self, zones: &Zones) -> Result<()> {
-        let rules = self.resolve_rules(zones)?;
-        for (interface, filter) in self.resolve_xdp_filters(zones)? {
+    /// Check every list that both XDP and nftables match by source on one interface.
+    fn validate_xdp_overlap(&self, zones: &Zones, rules: &[ResolvedRule]) -> Result<()> {
+        for ((interface, list), filter) in self.resolve_xdp_filters(zones)? {
             let mut covered = BTreeSet::new();
-            for rule in &rules {
-                if rule.blocklist != Direction::Inbound
+            for rule in rules {
+                if rule.list != list
+                    || rule.address != AddressField::Source
                     || !matches!(rule.chain, Chain::Input | Chain::Forward)
                     || !(rule.ingress.is_empty() || rule.ingress.contains(&interface))
                 {
@@ -565,14 +593,14 @@ impl Config {
                 }
                 if filter != XdpFilter::All && rule.connections == Connections::All {
                     bail!(
-                        "an nftables inbound rule on {interface} drops every packet, including the replies its XDP rule lets through; set connections = \"new\" on both"
+                        "an nftables rule for list {list} on {interface} drops every packet, including the replies its XDP rule lets through; set connections = \"new\" on both"
                     )
                 }
                 if filter == XdpFilter::NewWithNftables {
                     covered.insert(rule.chain);
                 } else if !self.xdp.allow_nftables_overlap {
                     bail!(
-                        "XDP and nftables inbound rules overlap on a resolved ingress interface; set xdp.allow_nftables_overlap = true to allow this"
+                        "XDP and nftables rules for list {list} overlap on ingress interface {interface}; set xdp.allow_nftables_overlap = true to allow this"
                     )
                 }
             }
@@ -581,14 +609,40 @@ impl Config {
             }
             if covered.is_empty() {
                 bail!(
-                    "the XDP rule on {interface} leaves UDP to nftables, but no nftables inbound input or forward rule covers that interface"
+                    "the XDP rule for list {list} on {interface} leaves UDP to nftables, but no nftables input or forward rule matches that list's sources there"
                 )
             }
             for (chain, name) in [(Chain::Input, "input"), (Chain::Forward, "forward")] {
                 if !covered.contains(&chain) {
                     log::warn!(
-                        "the XDP rule on {interface} leaves UDP to nftables, but no inbound {name} rule covers that interface; cidrwall will not filter that UDP traffic"
+                        "the XDP rule for list {list} on {interface} leaves UDP to nftables, but no {name} rule covers it; cidrwall will not filter that UDP traffic"
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check every list that both TC and nftables match by destination on one interface.
+    fn validate_tc_overlap(&self, zones: &Zones, rules: &[ResolvedRule]) -> Result<()> {
+        let interfaces = self.resolve_tc_lists(zones)?;
+        if !self.tc.rules.is_empty() && interfaces.is_empty() {
+            bail!("TC rules must resolve to at least one egress interface")
+        }
+        if self.tc.allow_nftables_overlap {
+            return Ok(());
+        }
+        for (interface, lists) in &interfaces {
+            for rule in rules {
+                if lists.contains(&rule.list)
+                    && rule.address == AddressField::Destination
+                    && matches!(rule.chain, Chain::Output | Chain::Forward)
+                    && (rule.egress.is_empty() || rule.egress.contains(interface))
+                {
+                    bail!(
+                        "TC and nftables rules for list {} overlap on egress interface {interface}; set tc.allow_nftables_overlap = true to allow this",
+                        rule.list
+                    )
                 }
             }
         }
@@ -599,26 +653,43 @@ impl Config {
         Duration::from_millis(self.runtime.debounce_ms)
     }
 
-    pub fn blocklist_path(&self, direction: Direction) -> Option<&Path> {
-        match direction {
-            Direction::Inbound => self.files.inbound.as_deref(),
-            Direction::Outbound => self.files.outbound.as_deref(),
-        }
+    pub fn list_path(&self, list: &ListName) -> Result<&Path> {
+        self.lists
+            .get(list)
+            .map(PathBuf::as_path)
+            .with_context(|| format!("list {list} is not defined"))
     }
 
-    pub fn uses(&self, direction: Direction) -> bool {
-        self.rules
-            .input
+    /// Lists used by any rule.
+    pub fn used_lists(&self) -> BTreeSet<ListName> {
+        let mut lists = self.nftables_lists();
+        lists.extend(self.xdp_lists());
+        lists.extend(self.tc_lists());
+        lists
+    }
+
+    pub fn nftables_lists(&self) -> BTreeSet<ListName> {
+        let Rules {
+            input,
+            forward,
+            output,
+        } = &self.rules;
+        let rules = input.iter().chain(forward).chain(output);
+        rules.map(|rule| rule.list.clone()).collect()
+    }
+
+    /// Lists used by XDP rules. Their order gives each one its bit in the maps.
+    pub fn xdp_lists(&self) -> BTreeSet<ListName> {
+        self.xdp
+            .rules
             .iter()
-            .chain(&self.rules.forward)
-            .chain(&self.rules.output)
-            .any(|rule| rule.blocklist == direction)
-            || self
-                .xdp
-                .rules
-                .iter()
-                .any(|rule| rule.blocklist == direction)
-            || self.tc.rules.iter().any(|rule| rule.blocklist == direction)
+            .map(|rule| rule.list.clone())
+            .collect()
+    }
+
+    /// Lists used by TC rules, ordered as for XDP.
+    pub fn tc_lists(&self) -> BTreeSet<ListName> {
+        self.tc.rules.iter().map(|rule| rule.list.clone()).collect()
     }
 
     /// Whether any XDP rule records outgoing flows.
@@ -629,39 +700,43 @@ impl Config {
             .any(|rule| rule.udp == Some(UdpFilter::Track))
     }
 
-    pub fn uses_nftables(&self, direction: Direction) -> bool {
-        self.rules
-            .input
-            .iter()
-            .chain(&self.rules.forward)
-            .chain(&self.rules.output)
-            .any(|rule| rule.blocklist == direction)
-    }
-
-    /// The filter for every interface an XDP rule covers.
-    pub fn resolve_xdp_filters(&self, zones: &Zones) -> Result<BTreeMap<String, XdpFilter>> {
+    /// The filter for each interface and list that XDP rules cover.
+    pub fn resolve_xdp_filters(
+        &self,
+        zones: &Zones,
+    ) -> Result<BTreeMap<(String, ListName), XdpFilter>> {
         let mut filters = BTreeMap::new();
         for rule in &self.xdp.rules {
             let filter = rule.filter()?;
             for interface in zones.interfaces(&rule.ingress_zones)? {
-                if *filters.entry(interface.clone()).or_insert(filter) != filter {
-                    bail!("XDP rules give {interface} different connections or udp settings")
+                let key = (interface, rule.list.clone());
+                if filters.get(&key).is_some_and(|other| *other != filter) {
+                    bail!(
+                        "XDP rules give list {} on {} different connections or udp settings",
+                        key.1,
+                        key.0
+                    )
                 }
+                filters.insert(key, filter);
             }
         }
         Ok(filters)
     }
 
-    pub fn resolve_tc_interfaces(
-        &self,
-        zones: &Zones,
-    ) -> Result<std::collections::BTreeSet<String>> {
-        let mut interfaces = std::collections::BTreeSet::new();
+    /// The lists TC drops on each egress interface.
+    pub fn resolve_tc_lists(&self, zones: &Zones) -> Result<BTreeMap<String, BTreeSet<ListName>>> {
+        let mut interfaces = BTreeMap::<_, BTreeSet<_>>::new();
         for rule in &self.tc.rules {
-            interfaces.extend(zones.interfaces(&rule.egress_zones)?);
+            for interface in zones.interfaces(&rule.egress_zones)? {
+                interfaces
+                    .entry(interface)
+                    .or_default()
+                    .insert(rule.list.clone());
+            }
         }
         Ok(interfaces)
     }
+
     pub fn reconcile(&self) -> Duration {
         Duration::from_secs(self.runtime.reconcile_secs)
     }
@@ -682,16 +757,7 @@ impl Config {
     }
 }
 
-impl Direction {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Inbound => "inbound",
-            Self::Outbound => "outbound",
-        }
-    }
-}
-
-pub fn open_blocklist(path: &Path) -> Result<std::io::BufReader<std::fs::File>> {
+pub fn open_list(path: &Path) -> Result<std::io::BufReader<std::fs::File>> {
     Ok(std::io::BufReader::new(
         std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?,
     ))
@@ -702,7 +768,7 @@ mod tests {
     use super::*;
 
     const INLINE_CONFIG: &str = r#"
-[files]
+[lists]
 inbound = "/data/inbound.txt"
 outbound = "/data/outbound.txt"
 
@@ -711,7 +777,7 @@ WAN = ["eth0"]
 LOCAL = { interfaces = [], local = true }
 
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 "#;
 
@@ -725,27 +791,30 @@ ingress_zones = ["WAN"]
     }
 
     #[test]
-    fn accepts_an_omitted_unused_blocklist() {
+    fn accepts_an_omitted_unused_list() {
         let text = INLINE_CONFIG.replace("outbound = \"/data/outbound.txt\"\n", "");
         let config: Config = toml::from_str(&text).unwrap();
 
         config.validate(false).unwrap();
-        assert!(config.blocklist_path(Direction::Inbound).is_some());
-        assert!(config.blocklist_path(Direction::Outbound).is_none());
+        assert_eq!(config.used_lists().len(), 1);
     }
 
     #[test]
-    fn rejects_an_omitted_referenced_blocklist() {
+    fn rejects_an_undefined_list() {
         let text = INLINE_CONFIG.replace("inbound = \"/data/inbound.txt\"\n", "");
         let config: Config = toml::from_str(&text).unwrap();
 
         let error = config.validate(false).unwrap_err().to_string();
-        assert!(error.contains("[files].inbound is required"));
+        assert!(error.contains("list inbound, which [lists] does not define"));
     }
 
     #[test]
     fn rejects_inline_and_file_zones_together() {
-        let text = INLINE_CONFIG.replacen("[files]", "[files]\nzones = \"/data/zones.json\"", 1);
+        let text = INLINE_CONFIG.replacen(
+            "[lists]",
+            "[files]\nzones = \"/data/zones.json\"\n[lists]",
+            1,
+        );
         let config: Config = toml::from_str(&text).unwrap();
 
         assert!(
@@ -808,8 +877,7 @@ ingress_zones = ["WAN"]
         let cli = Cli {
             config: config_path,
             zones: Some(zones_path),
-            inbound: None,
-            outbound: None,
+            list: vec![parse_list("outbound=/other/outbound.txt").unwrap()],
             table: None,
             priority: None,
             debounce_ms: None,
@@ -825,21 +893,28 @@ ingress_zones = ["WAN"]
         let config = Config::load(&cli).unwrap();
         let rules = config.resolve_rules(&config.load_zones().unwrap()).unwrap();
         assert_eq!(rules[0].ingress, ["wan0"]);
+        assert_eq!(
+            config.lists.values().collect::<Vec<_>>(),
+            [
+                Path::new("/data/inbound.txt"),
+                Path::new("/other/outbound.txt")
+            ]
+        );
     }
 
     #[test]
     fn accepts_xdp_ingress_with_nftables_output() {
         let text = r#"
-[files]
+[lists]
 inbound = "/data/inbound.txt"
 outbound = "/data/outbound.txt"
 [zones]
 WAN = ["eth0"]
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 [[rules.output]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 "#;
         let config: Config = toml::from_str(text).unwrap();
@@ -848,22 +923,9 @@ egress_zones = ["WAN"]
             config
                 .resolve_xdp_filters(&config.load_zones().unwrap())
                 .unwrap(),
-            [("eth0".to_owned(), XdpFilter::All)].into_iter().collect()
-        );
-    }
-
-    #[test]
-    fn rejects_xdp_outbound_rules() {
-        let text = INLINE_CONFIG
-            .replace("[[rules.input]]", "[[xdp.rules]]")
-            .replace("blocklist = \"inbound\"", "blocklist = \"outbound\"");
-        let config: Config = toml::from_str(&text).unwrap();
-        assert!(
-            config
-                .validate(false)
-                .unwrap_err()
-                .to_string()
-                .contains("only support the inbound")
+            [(("eth0".to_owned(), name("inbound")), XdpFilter::All)]
+                .into_iter()
+                .collect()
         );
     }
 
@@ -871,7 +933,7 @@ egress_zones = ["WAN"]
     fn rejects_accidental_xdp_nftables_overlap() {
         let text = INLINE_CONFIG.replace(
             "[[rules.input]]",
-            "[[xdp.rules]]\nblocklist = \"inbound\"\ningress_zones = [\"WAN\"]\n\n[[rules.input]]",
+            "[[xdp.rules]]\nlist = \"inbound\"\ningress_zones = [\"WAN\"]\n\n[[rules.input]]",
         );
         let config: Config = toml::from_str(&text).unwrap();
         assert!(
@@ -890,7 +952,7 @@ egress_zones = ["WAN"]
     #[test]
     fn accepts_tc_outbound_rules_and_deduplicates_interfaces() {
         let text = r#"
-[files]
+[lists]
 outbound = "/data/outbound.txt"
 [zones]
 WAN = ["eth0", "eth1"]
@@ -898,7 +960,7 @@ BACKUP = ["eth1"]
 [tc]
 attach_order = "last"
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN", "BACKUP"]
 "#;
         let config: Config = toml::from_str(text).unwrap();
@@ -906,34 +968,24 @@ egress_zones = ["WAN", "BACKUP"]
         assert_eq!(config.tc.attach_order, TcAttachOrder::Last);
         assert_eq!(
             config
-                .resolve_tc_interfaces(&config.load_zones().unwrap())
+                .resolve_tc_lists(&config.load_zones().unwrap())
                 .unwrap(),
-            ["eth0".to_owned(), "eth1".to_owned()].into_iter().collect()
+            ["eth0", "eth1"]
+                .map(|interface| (interface.to_owned(), [name("outbound")].into()))
+                .into()
         );
     }
 
     #[test]
-    fn rejects_tc_inbound_and_empty_egress_rules() {
-        let inbound = INLINE_CONFIG
-            .replace("[[rules.input]]", "[[tc.rules]]")
-            .replace("ingress_zones", "egress_zones");
-        let config: Config = toml::from_str(&inbound).unwrap();
-        assert!(
-            config
-                .validate(false)
-                .unwrap_err()
-                .to_string()
-                .contains("only support the outbound")
-        );
-
+    fn rejects_empty_egress_rules() {
         let empty = r#"
-[files]
+[lists]
 outbound = "/data/outbound.txt"
 [zones]
 WAN = ["eth0"]
 [tc]
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = []
 "#;
         let config: Config = toml::from_str(empty).unwrap();
@@ -949,16 +1001,16 @@ egress_zones = []
     #[test]
     fn rejects_accidental_tc_nftables_overlap() {
         let text = r#"
-[files]
+[lists]
 outbound = "/data/outbound.txt"
 [zones]
 WAN = ["eth0"]
 [tc]
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 [[rules.output]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 "#;
         let config: Config = toml::from_str(text).unwrap();
@@ -992,7 +1044,7 @@ egress_zones = ["WAN"]
     }
 
     const NEW_BASE: &str = r#"
-[files]
+[lists]
 inbound = "/data/inbound.txt"
 outbound = "/data/outbound.txt"
 [zones]
@@ -1001,6 +1053,10 @@ WAN2 = ["eth2"]
 BOTH = ["eth0", "eth2"]
 LAN = ["eth1"]
 "#;
+
+    fn name(value: &str) -> ListName {
+        value.parse().unwrap()
+    }
 
     fn check(rules: &str) -> Result<Config> {
         let config: Config = toml::from_str(&format!("{NEW_BASE}{rules}"))?;
@@ -1015,17 +1071,17 @@ LAN = ["eth1"]
     }
 
     fn xdp_rule(zone: &str, extra: &str) -> String {
-        format!("[[xdp.rules]]\nblocklist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{extra}\n")
+        format!("[[xdp.rules]]\nlist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{extra}\n")
     }
 
     fn nft_rule(chain: &str, zone: &str, extra: &str) -> String {
         let egress = if chain == "forward" {
-            "egress_zones = [\"LAN\"]"
+            "egress_zones = [\"LAN\"]\nmatch = \"source\""
         } else {
             ""
         };
         format!(
-            "[[rules.{chain}]]\nblocklist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{egress}\n{extra}\n"
+            "[[rules.{chain}]]\nlist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{egress}\n{extra}\n"
         )
     }
 
@@ -1037,11 +1093,15 @@ LAN = ["eth1"]
     fn rules_filter_all_connections_by_default() {
         let config = check(&xdp_rule("WAN", "")).unwrap();
         let filters = config.resolve_xdp_filters(&config.load_zones().unwrap());
-        assert_eq!(filters.unwrap()["eth0"], XdpFilter::All);
+        assert_eq!(
+            filters.unwrap()[&("eth0".to_owned(), name("inbound"))],
+            XdpFilter::All
+        );
         assert!(!config.tracks_flows());
         let config = check(&nft_rule("input", "WAN", "")).unwrap();
         let rules = config.resolve_rules(&config.load_zones().unwrap()).unwrap();
         assert_eq!(rules[0].connections, Connections::All);
+        assert_eq!(rules[0].address, AddressField::Source);
     }
 
     #[test]
@@ -1051,7 +1111,10 @@ LAN = ["eth1"]
         let config = check(&xdp_rule("WAN", TRACK)).unwrap();
         assert!(config.tracks_flows());
         let filters = config.resolve_xdp_filters(&config.load_zones().unwrap());
-        assert_eq!(filters.unwrap()["eth0"], XdpFilter::NewTracked);
+        assert_eq!(
+            filters.unwrap()[&("eth0".to_owned(), name("inbound"))],
+            XdpFilter::NewTracked
+        );
     }
 
     #[test]
@@ -1065,7 +1128,7 @@ LAN = ["eth1"]
     #[test]
     fn udp_left_to_nftables_needs_a_matching_rule() {
         let xdp = xdp_rule("BOTH", NFTABLES);
-        rejects(&xdp, "no nftables inbound input or forward rule covers");
+        rejects(&xdp, "no nftables input or forward rule matches");
         rejects(
             &(xdp.clone() + &nft_rule("input", "WAN", NEW)),
             "on eth2 leaves UDP to nftables",
@@ -1090,11 +1153,105 @@ LAN = ["eth1"]
     }
 
     #[test]
-    fn new_connections_apply_to_the_inbound_list_only() {
-        rejects(
-            "[[rules.output]]\nblocklist = \"outbound\"\nconnections = \"new\"\n",
-            "only valid with the inbound blocklist",
+    fn new_connections_are_judged_by_their_source() {
+        let reason = "connections = \"new\" needs an input or forward rule that matches the source";
+        let output = "[[rules.output]]\nlist = \"outbound\"\nconnections = \"new\"\n";
+        rejects(output, reason);
+        rejects(&format!("{output}match = \"source\"\n"), reason);
+        let forward = nft_rule("forward", "WAN", NEW);
+        rejects(&forward.replace("\"source\"", "\"destination\""), reason);
+        check(&forward).unwrap();
+    }
+
+    #[test]
+    fn rules_choose_which_address_to_match() {
+        let field = |rule: &str| {
+            let config = check(rule)?;
+            let rules = config.resolve_rules(&config.load_zones()?)?;
+            Ok::<_, anyhow::Error>(rules[0].address)
+        };
+        let input = nft_rule("input", "WAN", "");
+        assert_eq!(field(&input).unwrap(), AddressField::Source);
+        let destination = nft_rule("input", "WAN", "match = \"destination\"");
+        assert_eq!(field(&destination).unwrap(), AddressField::Destination);
+        let output = "[[rules.output]]\nlist = \"inbound\"\n";
+        assert_eq!(field(output).unwrap(), AddressField::Destination);
+        let forward = nft_rule("forward", "WAN", "").replace("match = \"source\"", "");
+        rejects(&forward, "forward rules must set match");
+    }
+
+    #[test]
+    fn lists_have_usable_names() {
+        for good in ["a", "drop-all_2", &"x".repeat(32)] {
+            assert_eq!(name(good).as_str(), good);
+        }
+        for bad in ["", "2nd", "_a", "A", "a.b", "a b", "a/b", &"x".repeat(33)] {
+            assert!(bad.parse::<ListName>().is_err(), "{bad}");
+            let text = format!("[lists]\n\"{bad}\" = \"/x\"\n");
+            assert!(toml::from_str::<Config>(&text).is_err(), "{bad}");
+        }
+        assert!(parse_list("a").is_err());
+        assert!(parse_list("a=").is_err());
+        assert!(parse_list("A=/x").is_err());
+        let cli = Cli::try_parse_from(["cidrwall", "--list", "a=/x,b=/y", "--list", "c=/z=1"]);
+        assert_eq!(cli.unwrap().list[2], (name("c"), "/z=1".into()));
+    }
+
+    #[test]
+    fn overlap_is_judged_for_each_list() {
+        let other = |rule: String| rule.replace("\"inbound\"", "\"outbound\"");
+        // Dropping everything from one list and new connections from another is the point.
+        let strict = other(xdp_rule("WAN", ""));
+        let config = check(&(xdp_rule("WAN", TRACK) + &strict)).unwrap();
+        let filters = config
+            .resolve_xdp_filters(&config.load_zones().unwrap())
+            .unwrap();
+        assert_eq!(
+            filters.into_values().collect::<Vec<_>>(),
+            [XdpFilter::NewTracked, XdpFilter::All]
         );
+        check(&(xdp_rule("WAN", TRACK) + &other(nft_rule("input", "WAN", "")))).unwrap();
+        // Matching destinations on input is not what XDP does.
+        check(&(xdp_rule("WAN", "") + &nft_rule("input", "WAN", "match = \"destination\"")))
+            .unwrap();
+        rejects(
+            &(xdp_rule("WAN", NFTABLES) + &other(nft_rule("input", "WAN", NEW))),
+            "no nftables input or forward rule matches",
+        );
+    }
+
+    #[test]
+    fn ebpf_backends_take_eight_lists() {
+        let config = |count: usize, rule: &str, zones: &str| {
+            let mut text = String::from("[zones]\nWAN = [\"eth0\"]\n[lists]\n");
+            for list in 0..count {
+                text += &format!("l{list} = \"/l{list}\"\n");
+            }
+            for list in 0..count {
+                text += &format!("[[{rule}]]\nlist = \"l{list}\"\n{zones} = [\"WAN\"]\n");
+            }
+            toml::from_str::<Config>(&text).unwrap().validate(false)
+        };
+        for (rule, zones) in [("xdp.rules", "ingress_zones"), ("tc.rules", "egress_zones")] {
+            config(8, rule, zones).unwrap();
+            let error = config(9, rule, zones).unwrap_err().to_string();
+            assert!(error.contains("the limit is 8"), "{error}");
+        }
+        config(20, "rules.input", "ingress_zones").unwrap();
+    }
+
+    #[test]
+    fn configurations_from_before_named_lists_are_explained() {
+        for old in [
+            "[files]\ninbound = \"/x\"\n",
+            "[files]\noutbound = \"/x\"\n",
+            "[[xdp.rules]]\nblocklist = \"inbound\"\ningress_zones = []\n",
+        ] {
+            let error = format!("{:#}", Config::parse(old).unwrap_err());
+            assert!(error.contains("predates named lists"), "{error}");
+        }
+        let error = format!("{:#}", Config::parse("[files]\nother = 1\n").unwrap_err());
+        assert!(!error.contains("predates"), "{error}");
     }
 
     #[test]

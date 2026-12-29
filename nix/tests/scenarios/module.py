@@ -61,7 +61,7 @@ with subtest("nftables alone runs with fewer capabilities"):
     router.succeed("systemctl stop cidrwall; rm -rf /sys/fs/bpf/cidrwall /sys/fs/bpf/cidrwall-tc")
     router.succeed("/run/booted-system/specialisation/nftables-only/bin/switch-to-configuration test")
     router.wait_until_succeeds(
-        "journalctl -b -u cidrwall -o cat | grep -F 'activated blocklist generations: reason=startup'", timeout=60
+        "journalctl -b -u cidrwall -o cat | grep -F 'activated all nftables lists: reason=startup'", timeout=60
     )
     capabilities = show("CapabilityBoundingSet")
     assert capabilities == "cap_net_admin", capabilities

@@ -6,14 +6,14 @@
 
 use crate::{
     config::Config,
-    metrics::{Engine, Metrics, Sample, sample, unix_now},
+    metrics::{ApplyState, Engine, Metrics, Sample, sample, unix_now},
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::{fs, path::Path, thread, time::Duration};
+use std::{collections::BTreeSet, fs, path::Path, thread, time::Duration};
 
 /// Bumped when a field changes meaning or goes away; new fields keep the version.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -21,7 +21,7 @@ struct Status {
     version: u32,
     /// Unix seconds of this snapshot.
     updated: u64,
-    /// One entry per enforcement path: a backend applying a blocklist in a direction.
+    /// One entry per backend.
     enforcement: Vec<Enforcement>,
     reconcile_failures: u64,
     /// Backends whose packet counters could not be read for this snapshot.
@@ -32,28 +32,47 @@ struct Status {
 #[serde(rename_all = "camelCase")]
 struct Enforcement {
     backend: &'static str,
-    direction: &'static str,
-    interfaces: Vec<String>,
+    interfaces: BTreeSet<String>,
     ipv4_prefixes: u64,
     ipv6_prefixes: u64,
-    source_cidrs: u64,
     /// Active A/B map slot (XDP and TC only).
     active_slot: Option<u32>,
-    /// Unix seconds of the last successful apply.
+    /// Unix seconds since when every list has been current: the oldest of their last applies.
     last_success: Option<u64>,
-    /// The most recent apply succeeded; false before the first one.
+    /// The most recent apply of every list succeeded; false before the first one.
     last_apply_ok: bool,
     /// Rejected reloads; the previous generation stayed active.
     apply_failures: u64,
     dropped: Counter,
     /// nftables counts drops only.
     passed: Option<Counter>,
+    lists: Vec<List>,
+}
+
+/// XDP and TC apply their lists together, so there each list repeats the backend's outcome.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct List {
+    name: String,
+    source_cidrs: u64,
+    last_success: Option<u64>,
+    last_apply_ok: bool,
+    dropped: Counter,
 }
 
 #[derive(Debug, Default, Serialize, PartialEq, Eq)]
 struct Counter {
     packets: u64,
     bytes: u64,
+}
+
+impl Counter {
+    fn sum(values: impl Iterator<Item = (u64, u64)>) -> Self {
+        values.fold(Self::default(), |total, (packets, bytes)| Self {
+            packets: total.packets.saturating_add(packets),
+            bytes: total.bytes.saturating_add(bytes),
+        })
+    }
 }
 
 /// Start the writer thread when `status.file` is set.
@@ -90,54 +109,17 @@ pub fn spawn(config: &Config, metrics: &Metrics) -> Result<()> {
 
 fn build(sample: &Sample, now: u64) -> Status {
     let state = &sample.state;
-    let enforcement = state
-        .applies
-        .iter()
-        .map(|(&(engine, direction), apply)| {
-            let mut dropped = Counter::default();
-            let mut passed = (engine != Engine::Nftables).then(Counter::default);
-            for packet in sample
-                .packets
+    let engines: BTreeSet<_> = state.applies.keys().map(|(engine, _)| *engine).collect();
+    let enforcement = engines
+        .into_iter()
+        .map(|engine| {
+            let applies: Vec<_> = state
+                .applies
                 .iter()
-                .filter(|p| p.engine == engine && p.direction == direction)
-            {
-                let counter = if packet.verdict == "drop" {
-                    Some(&mut dropped)
-                } else {
-                    passed.as_mut()
-                };
-                if let Some(counter) = counter {
-                    counter.packets = counter.packets.saturating_add(packet.packets);
-                    counter.bytes = counter.bytes.saturating_add(packet.bytes);
-                }
-            }
-            let interfaces = if engine == Engine::Nftables {
-                state
-                    .nft_interfaces
-                    .get(&direction)
-                    .map(|names| names.iter().cloned().collect())
-                    .unwrap_or_default()
-            } else {
-                state
-                    .interfaces
-                    .get(&engine)
-                    .map(|names| names.values().cloned().collect())
-                    .unwrap_or_default()
-            };
-            Enforcement {
-                backend: engine.name(),
-                direction: direction.name(),
-                interfaces,
-                ipv4_prefixes: apply.ipv4_entries,
-                ipv6_prefixes: apply.ipv6_entries,
-                source_cidrs: apply.source_cidrs,
-                active_slot: apply.active_slot,
-                last_success: apply.last_success_unix,
-                last_apply_ok: apply.last_ok,
-                apply_failures: apply.failures,
-                dropped,
-                passed,
-            }
+                .filter(|((applied, _), _)| *applied == engine)
+                .map(|(_, apply)| apply)
+                .collect();
+            enforcement(sample, engine, &applies)
         })
         .collect();
     Status {
@@ -146,6 +128,68 @@ fn build(sample: &Sample, now: u64) -> Status {
         enforcement,
         reconcile_failures: state.reconcile_failures,
         counter_errors: sample.failed.iter().map(|e| e.name()).collect(),
+    }
+}
+
+fn enforcement(sample: &Sample, engine: Engine, applies: &[&ApplyState]) -> Enforcement {
+    let state = &sample.state;
+    let packets = |verdict: &str| {
+        let packets = sample.packets.iter();
+        Counter::sum(
+            packets
+                .filter(|p| p.engine == engine && p.verdict == verdict)
+                .map(|p| (p.packets, p.bytes)),
+        )
+    };
+    let list_drops = |name: Option<&str>| {
+        let lists = sample.lists.iter();
+        Counter::sum(
+            lists
+                .filter(|l| l.engine == engine && name.is_none_or(|name| l.list.as_str() == name))
+                .map(|l| (l.packets, l.bytes)),
+        )
+    };
+    let nftables = engine == Engine::Nftables;
+    Enforcement {
+        backend: engine.name(),
+        interfaces: if nftables {
+            state.nft_interfaces.values().flatten().cloned().collect()
+        } else {
+            let names = state.interfaces.get(&engine);
+            names
+                .into_iter()
+                .flat_map(|n| n.values().cloned())
+                .collect()
+        },
+        ipv4_prefixes: applies.iter().map(|apply| apply.ipv4_entries).sum(),
+        ipv6_prefixes: applies.iter().map(|apply| apply.ipv6_entries).sum(),
+        active_slot: applies.iter().find_map(|apply| apply.active_slot),
+        // `None` sorts first, so one list that never loaded shows here.
+        last_success: applies
+            .iter()
+            .map(|apply| apply.last_success_unix)
+            .min()
+            .flatten(),
+        last_apply_ok: applies.iter().all(|apply| apply.last_ok),
+        apply_failures: applies.iter().map(|apply| apply.failures).sum(),
+        dropped: if nftables {
+            list_drops(None)
+        } else {
+            packets("drop")
+        },
+        passed: (!nftables).then(|| packets("pass")),
+        lists: applies
+            .iter()
+            .flat_map(|apply| {
+                apply.source_cidrs.iter().map(|(list, cidrs)| List {
+                    name: list.to_string(),
+                    source_cidrs: *cidrs,
+                    last_success: apply.last_success_unix,
+                    last_apply_ok: apply.last_ok,
+                    dropped: list_drops(Some(list.as_str())),
+                })
+            })
+            .collect(),
     }
 }
 
@@ -161,8 +205,8 @@ fn write(path: &Path, status: &Status) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Direction;
-    use crate::metrics::PacketSample;
+    use crate::config::ListName;
+    use crate::metrics::{ApplyStats, ListSample, PacketSample};
     use std::collections::BTreeMap;
 
     /// Interface names by index, as the eBPF managers record them.
@@ -170,16 +214,13 @@ mod tests {
         pairs.iter().map(|(i, n)| (*i, (*n).to_string())).collect()
     }
 
-    fn packet(
-        engine: Engine,
-        direction: Direction,
-        interface: &str,
-        verdict: &'static str,
-        n: u64,
-    ) -> PacketSample {
+    fn list(name: &str) -> ListName {
+        name.parse().unwrap()
+    }
+
+    fn packet(interface: &str, verdict: &'static str, n: u64) -> PacketSample {
         PacketSample {
-            engine,
-            direction,
+            engine: Engine::Xdp,
             interface: interface.into(),
             family: "ipv4",
             verdict,
@@ -188,52 +229,98 @@ mod tests {
         }
     }
 
+    fn drops(engine: Engine, name: &str, n: u64) -> ListSample {
+        ListSample {
+            engine,
+            list: list(name),
+            family: "ipv4",
+            packets: n,
+            bytes: n * 100,
+        }
+    }
+
     #[test]
-    fn sums_counters_per_enforcement_path() {
+    fn summarizes_each_backend_and_its_lists() {
         let metrics = Metrics::default();
-        metrics.configure(Engine::Xdp, Direction::Inbound);
+        metrics.configure_ebpf(Engine::Xdp, [list("a"), list("b")].into());
         metrics.set_interfaces(Engine::Xdp, names(&[(2, "wan0"), (3, "wan1")]));
-        metrics.applied(Engine::Xdp, Direction::Inbound, 10, 2, 11, Some(1));
-        metrics.configure(Engine::Nftables, Direction::Outbound);
-        metrics.set_nft_interfaces(Direction::Outbound, ["wan0".to_string()].into());
-        metrics.apply_failed(Engine::Nftables, Direction::Outbound);
+        metrics.applied_ebpf(
+            Engine::Xdp,
+            ApplyStats {
+                ipv4_prefixes: 10,
+                ipv6_prefixes: 2,
+                source_cidrs: [(list("a"), 11), (list("b"), 4)].into(),
+                slot: 1,
+            },
+        );
+        metrics.configure_nftables(&list("a"), ["wan0".to_string()].into());
+        metrics.configure_nftables(&list("c"), ["lan0".to_string()].into());
+        metrics.applied_nftables(&crate::netlink::ListGeneration {
+            list: list("a"),
+            ipv4_set: String::new(),
+            ipv6_set: String::new(),
+            ipv4_intervals: 7,
+            ipv6_intervals: 0,
+            ipv4_boundaries: 14,
+            ipv6_boundaries: 0,
+            source_cidrs: 8,
+        });
+        metrics.apply_failed(Engine::Nftables, Some(&list("c")));
         metrics.reconcile_failed();
         let sample = Sample {
             flow_events: Vec::new(),
             state: crate::metrics::state(&metrics),
             packets: vec![
-                packet(Engine::Xdp, Direction::Inbound, "wan0", "drop", 5),
-                packet(Engine::Xdp, Direction::Inbound, "wan1", "drop", 2),
-                packet(Engine::Xdp, Direction::Inbound, "wan0", "pass", 40),
-                packet(Engine::Nftables, Direction::Outbound, "", "drop", 3),
+                packet("wan0", "drop", 5),
+                packet("wan1", "drop", 2),
+                packet("wan0", "pass", 40),
+            ],
+            lists: vec![
+                drops(Engine::Xdp, "a", 6),
+                drops(Engine::Xdp, "b", 1),
+                drops(Engine::Nftables, "a", 3),
+                drops(Engine::Nftables, "c", 1),
             ],
             failed: vec![Engine::Tc],
         };
 
         let status = build(&sample, 1_000);
         let json = serde_json::to_value(&status).unwrap();
-        assert_eq!(json["version"], 1);
+        assert_eq!(json["version"], 2);
         assert_eq!(json["updated"], 1_000);
         assert_eq!(json["reconcileFailures"], 1);
         assert_eq!(json["counterErrors"], serde_json::json!(["tc"]));
         let nft = &json["enforcement"][0];
         assert_eq!(nft["backend"], "nftables");
-        assert_eq!(nft["direction"], "outbound");
-        assert_eq!(nft["interfaces"], serde_json::json!(["wan0"]));
+        assert_eq!(nft["interfaces"], serde_json::json!(["lan0", "wan0"]));
+        assert_eq!(nft["ipv4Prefixes"], 7);
         assert_eq!(nft["lastApplyOk"], false);
         assert_eq!(nft["lastSuccess"], serde_json::Value::Null);
         assert_eq!(nft["applyFailures"], 1);
         assert_eq!(
             nft["dropped"],
-            serde_json::json!({"packets": 3, "bytes": 300})
+            serde_json::json!({"packets": 4, "bytes": 400})
         );
+        // The list that failed is named, though the other one is fine.
+        let oks: Vec<_> = nft["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|list| (list["name"].as_str(), list["lastApplyOk"].as_bool()))
+            .collect();
+        assert_eq!(oks, [(Some("a"), Some(true)), (Some("c"), Some(false))]);
         assert_eq!(nft["passed"], serde_json::Value::Null);
         let xdp = &json["enforcement"][1];
         assert_eq!(xdp["backend"], "xdp");
         assert_eq!(xdp["interfaces"], serde_json::json!(["wan0", "wan1"]));
         assert_eq!(xdp["ipv4Prefixes"], 10);
         assert_eq!(xdp["ipv6Prefixes"], 2);
-        assert_eq!(xdp["sourceCidrs"], 11);
+        assert_eq!(xdp["lists"][0]["sourceCidrs"], 11);
+        assert_eq!(xdp["lists"][1]["sourceCidrs"], 4);
+        assert_eq!(
+            xdp["lists"][1]["dropped"],
+            serde_json::json!({"packets": 1, "bytes": 100})
+        );
         assert_eq!(xdp["activeSlot"], 1);
         assert_eq!(xdp["lastApplyOk"], true);
         assert_eq!(
@@ -254,6 +341,7 @@ mod tests {
             flow_events: Vec::new(),
             state: crate::metrics::state(&Metrics::default()),
             packets: Vec::new(),
+            lists: Vec::new(),
             failed: Vec::new(),
         };
         write(&path, &build(&sample, 1)).unwrap();

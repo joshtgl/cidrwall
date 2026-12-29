@@ -1,4 +1,7 @@
-use crate::config::{Connections, Direction, RuleMapping, Rules};
+use crate::{
+    config::{Connections, ListName, RuleMapping, Rules},
+    rules::AddressField,
+};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -63,7 +66,8 @@ pub enum Chain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedRule {
     pub chain: Chain,
-    pub blocklist: Direction,
+    pub list: ListName,
+    pub address: AddressField,
     pub ingress: Vec<String>,
     pub egress: Vec<String>,
     pub connections: Connections,
@@ -160,11 +164,25 @@ impl Zones {
             }
             _ => {}
         }
+        let address = match (rule.address, chain) {
+            (Some(address), _) => address,
+            (None, Chain::Input) => AddressField::Source,
+            (None, Chain::Output) => AddressField::Destination,
+            (None, Chain::Forward) => {
+                bail!("forward rules must set match = \"source\" or match = \"destination\"")
+            }
+        };
+        if rule.connections == Connections::New
+            && (chain == Chain::Output || address != AddressField::Source)
+        {
+            bail!("connections = \"new\" needs an input or forward rule that matches the source")
+        }
         let ingress = self.expand(&rule.ingress_zones, chain == Chain::Forward)?;
         let egress = self.expand(&rule.egress_zones, chain == Chain::Forward)?;
         Ok(ResolvedRule {
             chain,
-            blocklist: rule.blocklist,
+            list: rule.list.clone(),
+            address,
             ingress,
             egress,
             connections: rule.connections,
@@ -202,7 +220,8 @@ mod tests {
     fn resolves_multiple_mappings_and_interfaces() {
         let rules = Rules {
             input: vec![RuleMapping {
-                blocklist: Direction::Inbound,
+                list: "hostile".parse().unwrap(),
+                address: Some(AddressField::Source),
                 ingress_zones: vec!["WAN".into()],
                 egress_zones: vec![],
                 connections: Connections::All,
@@ -218,7 +237,8 @@ mod tests {
         let rules = Rules {
             input: vec![],
             forward: vec![RuleMapping {
-                blocklist: Direction::Inbound,
+                list: "hostile".parse().unwrap(),
+                address: Some(AddressField::Source),
                 ingress_zones: vec!["LOCAL".into()],
                 egress_zones: vec!["WAN".into()],
                 connections: Connections::All,

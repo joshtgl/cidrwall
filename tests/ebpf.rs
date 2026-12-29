@@ -15,13 +15,13 @@
 
 use aya::{
     Ebpf, EbpfLoader, TestRun, TestRunOptions,
-    maps::{HashMap, LpmTrie, PerCpuArray, PerCpuHashMap, PerCpuValues, lpm_trie::Key},
+    maps::{Array, HashMap, LpmTrie, PerCpuArray, PerCpuHashMap, PerCpuValues, lpm_trie::Key},
     programs::{SchedClassifier, Xdp},
     util::nr_cpus,
 };
 use cidrwall_common::{
-    Counters, Family, FlowEvent, MODE_ALL, MODE_NEW_NFTABLES, MODE_NEW_TRACK, counter_index,
-    packet::FlowKey,
+    Control, Counters, Family, FlowEvent, LAYOUT_VERSION, MAX_LISTS, Policy, PolicyKey,
+    counter_index, packet::FlowKey,
 };
 use std::{fs, path::PathBuf, sync::atomic::AtomicU32, thread, time::Duration};
 
@@ -30,6 +30,20 @@ const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cidrwall-xdp"));
 const LOOPBACK: u32 = 1;
 const XDP_DROP: u32 = 1;
 const XDP_PASS: u32 = 2;
+
+/// Policies for the list with bit 1, which contains the `LISTED` addresses.
+const ALL: Policy = policy(1, 0, 0);
+const TRACK: Policy = policy(0, 1, 0);
+const NFTABLES: Policy = policy(0, 0, 1);
+
+const fn policy(all: u8, track: u8, nftables: u8) -> Policy {
+    Policy {
+        all,
+        track,
+        nftables,
+        reserved: 0,
+    }
+}
 
 const LISTED: [u8; 4] = [192, 0, 2, 2];
 const UNLISTED: [u8; 4] = [198, 51, 100, 2];
@@ -50,7 +64,7 @@ struct Programs {
 }
 
 impl Programs {
-    fn load(mode: u32, timeout: Duration) -> Self {
+    fn load(policy: Policy, timeout: Duration) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let pins = PathBuf::from(format!(
             "/sys/fs/bpf/cidrwall-test-{}-{}",
@@ -73,12 +87,8 @@ impl Programs {
         let tracker: &mut SchedClassifier = programs.program("cidrwall_track");
         tracker.load().unwrap();
 
-        let mut list: LpmTrie<_, [u8; 4], u8> = programs.map("IPV4_A");
-        list.insert(&Key::new(32, LISTED), &1, 0).unwrap();
-        let mut list: LpmTrie<_, [u8; 16], u8> = programs.map("IPV6_A");
-        list.insert(&Key::new(128, LISTED6), &1, 0).unwrap();
-        let mut modes: HashMap<_, u32, u32> = programs.map("MODES");
-        modes.insert(&LOOPBACK, &mode, 0).unwrap();
+        programs.set_lists(1);
+        programs.set_policy(0, policy);
         let mut counters: PerCpuHashMap<_, u32, Counters> = programs.map("COUNTERS");
         let zeroed = vec![Counters::default(); nr_cpus().unwrap().get() as usize];
         counters
@@ -87,8 +97,36 @@ impl Programs {
         programs
     }
 
-    fn new(mode: u32) -> Self {
-        Self::load(mode, Duration::from_secs(180))
+    fn set_policy(&mut self, slot: u32, policy: Policy) {
+        let mut policies: HashMap<_, PolicyKey, Policy> = self.map("POLICY");
+        let ifindex = LOOPBACK;
+        policies
+            .insert(&PolicyKey { ifindex, slot }, &policy, 0)
+            .unwrap();
+    }
+
+    /// Put the listed addresses on these lists, in slot A.
+    fn set_lists(&mut self, lists: u8) {
+        let mut trie: LpmTrie<_, [u8; 4], u8> = self.map("IPV4_A");
+        trie.insert(&Key::new(32, LISTED), &lists, 0).unwrap();
+        let mut trie: LpmTrie<_, [u8; 16], u8> = self.map("IPV6_A");
+        trie.insert(&Key::new(128, LISTED6), &lists, 0).unwrap();
+    }
+
+    /// Dropped packets counted for each list.
+    fn list_drops(&mut self, family: Family) -> Vec<u64> {
+        let drops: PerCpuArray<_, Counters> = self.map("LIST_DROPS");
+        let index = counter_index(family, true);
+        (0..MAX_LISTS)
+            .map(|list| {
+                let cpus = drops.get(&list, 0).unwrap();
+                cpus.iter().map(|cpu| cpu.slots[index].packets).sum()
+            })
+            .collect()
+    }
+
+    fn new(policy: Policy) -> Self {
+        Self::load(policy, Duration::from_secs(180))
     }
 
     fn program<'a, T>(&'a mut self, name: &str) -> &'a mut T
@@ -250,7 +288,7 @@ const SYN_ACK: u8 = 0x12;
 const ACK: u8 = 0x10;
 
 /// Packets from the listed address, and whether each is dropped while no flow is open.
-/// `None` depends on how the mode handles UDP.
+/// `None` depends on how the policy handles UDP.
 fn packets() -> Vec<(String, Vec<u8>, Option<bool>)> {
     let mut packets = Vec::new();
     let mut add = |name: String, frame: Vec<u8>, dropped| packets.push((name, frame, dropped));
@@ -387,8 +425,8 @@ fn packets() -> Vec<(String, Vec<u8>, Option<bool>)> {
     packets
 }
 
-fn judge_everything(mode: u32, expected: impl Fn(Option<bool>) -> bool) {
-    let mut programs = Programs::new(mode);
+fn judge_everything(policy: Policy, expected: impl Fn(Option<bool>) -> bool) {
+    let mut programs = Programs::new(policy);
     let mut wrong = Vec::new();
     for (name, frame, dropped) in packets() {
         let want = if expected(dropped) {
@@ -407,26 +445,26 @@ fn judge_everything(mode: u32, expected: impl Fn(Option<bool>) -> bool) {
 #[test]
 #[ignore = "requires root"]
 fn all_mode_drops_every_listed_packet() {
-    judge_everything(MODE_ALL, |_| true);
+    judge_everything(ALL, |_| true);
 }
 
 #[test]
 #[ignore = "requires root"]
 fn tracking_mode_drops_new_connections_and_unknown_flows() {
-    judge_everything(MODE_NEW_TRACK, |dropped| dropped.unwrap_or(true));
+    judge_everything(TRACK, |dropped| dropped.unwrap_or(true));
 }
 
 #[test]
 #[ignore = "requires root"]
 fn nftables_mode_passes_what_it_cannot_judge() {
-    judge_everything(MODE_NEW_NFTABLES, |dropped| dropped.unwrap_or(false));
+    judge_everything(NFTABLES, |dropped| dropped.unwrap_or(false));
 }
 
 #[test]
 #[ignore = "requires root"]
-fn unlisted_and_foreign_frames_pass_in_every_mode() {
-    for mode in [MODE_ALL, MODE_NEW_TRACK, MODE_NEW_NFTABLES] {
-        let mut programs = Programs::new(mode);
+fn unlisted_and_foreign_frames_pass_under_every_policy() {
+    for policy in [ALL, TRACK, NFTABLES] {
+        let mut programs = Programs::new(policy);
         let arp = [vec![0xff; 12], vec![0x08, 0x06], vec![0; 28]].concat();
         for frame in [
             v4(UNLISTED, OURS, TCP).frame(&tcp(SYN)),
@@ -437,7 +475,7 @@ fn unlisted_and_foreign_frames_pass_in_every_mode() {
             arp,
             v4(LISTED, OURS, TCP).frame(&[])[..24].to_vec(),
         ] {
-            assert_eq!(programs.receive(&frame), XDP_PASS, "mode {mode}");
+            assert_eq!(programs.receive(&frame), XDP_PASS, "{policy:?}");
         }
         assert_eq!(programs.packets(Family::Ipv4, false), 3);
         assert_eq!(programs.packets(Family::Ipv6, false), 1);
@@ -448,19 +486,127 @@ fn unlisted_and_foreign_frames_pass_in_every_mode() {
 
 #[test]
 #[ignore = "requires root"]
-fn an_interface_without_a_mode_drops_everything_listed() {
-    let mut programs = Programs::new(MODE_NEW_TRACK);
-    let mut modes: HashMap<_, u32, u32> = programs.map("MODES");
-    modes.remove(&LOOPBACK).unwrap();
+fn an_interface_without_a_policy_drops_everything_listed() {
+    let mut programs = Programs::new(TRACK);
+    let mut policies: HashMap<_, PolicyKey, Policy> = programs.map("POLICY");
+    let ifindex = LOOPBACK;
+    policies.remove(&PolicyKey { ifindex, slot: 0 }).unwrap();
     let ack = v4(LISTED, OURS, TCP).frame(&tcp(ACK));
     assert_eq!(programs.receive(&ack), XDP_DROP);
     assert_eq!(programs.packets(Family::Ipv4, true), 1);
 }
 
+/// Each of two lists gets each possible setting, and the address is on every combination of them.
+#[test]
+#[ignore = "requires root"]
+fn the_strictest_list_decides_and_is_counted() {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+    enum Rule {
+        None,
+        Nftables,
+        Track,
+        All,
+    }
+    let rules = [Rule::None, Rule::Nftables, Rule::Track, Rule::All];
+    let mut programs = Programs::new(Policy::default());
+    // For each packet, the weakest rule that drops it.
+    let frames = [
+        (tcp(SYN), TCP, Rule::Nftables),
+        (udp(53, 4000), UDP, Rule::Track),
+        (tcp(ACK), TCP, Rule::All),
+    ];
+    for first in rules {
+        for second in rules {
+            let mut policy = Policy::default();
+            for (bit, rule) in [(1, first), (2, second)] {
+                match rule {
+                    Rule::None => {}
+                    Rule::Nftables => policy.nftables |= bit,
+                    Rule::Track => policy.track |= bit,
+                    Rule::All => policy.all |= bit,
+                }
+            }
+            programs.set_policy(0, policy);
+            for lists in 1..=3u8 {
+                programs.set_lists(lists);
+                let on: Vec<_> = [(0, first), (1, second)]
+                    .into_iter()
+                    .filter(|(list, _)| lists & 1 << list != 0)
+                    .collect();
+                let strictest = on.iter().map(|(_, rule)| *rule).max().unwrap();
+                for (payload, protocol, needs) in &frames {
+                    let case = format!("{first:?} {second:?} lists={lists} needs {needs:?}");
+                    for (family, frame) in [
+                        (Family::Ipv4, v4(LISTED, OURS, *protocol).frame(payload)),
+                        (Family::Ipv6, v6(LISTED6, OURS6, *protocol).frame(payload)),
+                    ] {
+                        let mut expected = programs.list_drops(family);
+                        let verdict = programs.receive(&frame);
+                        if strictest < *needs {
+                            assert_eq!(verdict, XDP_PASS, "{case}");
+                        } else {
+                            assert_eq!(verdict, XDP_DROP, "{case}");
+                            // `all` takes the packet before any other rule looks at it.
+                            let blamed = on
+                                .iter()
+                                .find(|(_, rule)| {
+                                    rule >= needs && (strictest < Rule::All || *rule == Rule::All)
+                                })
+                                .unwrap();
+                            expected[blamed.0] += 1;
+                        }
+                        assert_eq!(programs.list_drops(family), expected, "{case}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires root"]
+fn a_slot_uses_its_own_policy() {
+    let mut programs = Programs::new(TRACK);
+    // Slot B marks the same address with another bit, which its own policy knows.
+    let mut trie: LpmTrie<_, [u8; 4], u8> = programs.map("IPV4_B");
+    trie.insert(&Key::new(32, LISTED), &2, 0).unwrap();
+    programs.set_policy(1, policy(2, 0, 0));
+    let ack = v4(LISTED, OURS, TCP).frame(&tcp(ACK));
+    assert_eq!(programs.receive(&ack), XDP_PASS);
+    let mut control: Array<_, Control> = programs.map("CONTROL");
+    let state = Control {
+        layout_version: LAYOUT_VERSION,
+        active_slot: 1,
+    };
+    control.set(0, &state, 0).unwrap();
+    assert_eq!(programs.receive(&ack), XDP_DROP);
+    assert_eq!(programs.list_drops(Family::Ipv4)[..2], [0, 1]);
+}
+
+#[test]
+#[ignore = "requires root"]
+fn flows_are_recorded_only_where_they_decide() {
+    let out = v4(OURS, LISTED, UDP).frame(&udp(4000, 53));
+    for (policy, recorded) in [
+        (ALL, 0),
+        (NFTABLES, 0),
+        (Policy::default(), 0),
+        (TRACK, 1),
+        // Another list drops the replies anyway.
+        (policy(2, 1, 0), 0),
+        (policy(0, 1, 2), 1),
+    ] {
+        let mut programs = Programs::new(policy);
+        programs.set_lists(3);
+        programs.send(&out);
+        assert_eq!(programs.flows().len(), recorded, "{policy:?}");
+    }
+}
+
 #[test]
 #[ignore = "requires root"]
 fn tracked_flows_admit_only_their_own_replies() {
-    let mut programs = Programs::new(MODE_NEW_TRACK);
+    let mut programs = Programs::new(TRACK);
     for (out, reply, other_host) in [
         (
             v4(OURS, LISTED, UDP),
@@ -500,7 +646,7 @@ fn tracked_flows_admit_only_their_own_replies() {
 #[test]
 #[ignore = "requires root"]
 fn only_stateful_flows_to_listed_addresses_are_recorded() {
-    let mut programs = Programs::new(MODE_NEW_TRACK);
+    let mut programs = Programs::new(TRACK);
     let later = Ip {
         fragment: 0x0010,
         ..v4(OURS, LISTED, UDP)
@@ -533,7 +679,7 @@ fn only_stateful_flows_to_listed_addresses_are_recorded() {
 #[test]
 #[ignore = "requires root"]
 fn expired_flows_are_closed_until_our_side_sends_again() {
-    let mut programs = Programs::load(MODE_NEW_TRACK, Duration::from_millis(400));
+    let mut programs = Programs::load(TRACK, Duration::from_millis(400));
     let out = v4(OURS, LISTED, UDP).frame(&udp(4000, 53));
     let reply = v4(LISTED, OURS, UDP).frame(&udp(53, 4000));
     programs.send(&out);

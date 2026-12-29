@@ -1,15 +1,14 @@
 use crate::harness::*;
 
-const READY: &str = "activated TC blocklist: reason=startup";
+const READY: &str = "activated TC lists: reason=startup";
 const ATTACHED: &str = "attached TCX:";
 const EGRESS: &str = r#"
 [tc]
 pin_path = "$BPF/tc"
 ipv4_max_entries = 1024
 ipv6_max_entries = 1024
-populate_batch_elements = 2
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]
 "#;
 
@@ -20,7 +19,7 @@ fn listed() -> Topology {
 }
 
 fn drops(net: &Topology, family: &str) -> u64 {
-    net.packets("tc", "outbound", "wan0", family, "drop")
+    net.packets("tc", "wan0", family, "drop")
 }
 
 #[test]
@@ -43,7 +42,7 @@ fn blocks_local_and_forwarded_egress_beside_a_software_flowtable() {
     }
     assert!(drops(&net, "ipv4") > 0);
     assert!(drops(&net, "ipv6") > 0);
-    assert!(net.packets("tc", "outbound", "wan0", "ipv4", "pass") > 0);
+    assert!(net.packets("tc", "wan0", "ipv4", "pass") > 0);
 }
 
 #[test]
@@ -56,7 +55,7 @@ fn reload_is_atomic_and_rejects_bad_lists() {
         &["198.51.100.2/32", "2001:db8:200::2/128", "not-a-cidr"],
     );
     eventually("the rejected reload to be counted", || {
-        net.metric(r#"cidrwall_apply_failures_total{backend="tc",direction="outbound"}"#)
+        net.metric(r#"cidrwall_apply_failures_total{backend="tc"}"#)
             .is_some_and(|value| value > 0)
     });
     net.router.assert_no_ping(WAN_B);

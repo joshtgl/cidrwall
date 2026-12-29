@@ -1,4 +1,5 @@
-[files]
+# Files of addresses, under names of your choice. The rules below say what each one is for.
+[lists]
 inbound = "/data/inbound.txt"
 outbound = "/data/outbound.txt"
 
@@ -23,7 +24,6 @@ mode = "auto"
 pin_path = "/sys/fs/bpf/cidrwall"
 ipv4_max_entries = 5000000
 ipv6_max_entries = 5000000
-populate_batch_elements = 2000
 allow_nftables_overlap = false
 # For rules with udp = "track".
 flow_max_entries = 65536
@@ -35,7 +35,6 @@ cleanup_on_exit = false
 pin_path = "/sys/fs/bpf/cidrwall-tc"
 ipv4_max_entries = 5000000
 ipv6_max_entries = 5000000
-populate_batch_elements = 2000
 attach_order = "first"
 allow_nftables_overlap = false
 allow_hardware_flowtable_bypass = false
@@ -58,11 +57,11 @@ reconcile_secs = 60
 # Drop only connections that listed addresses start, so replies to our own still arrive. This needs a
 # stateful firewall that drops unsolicited WAN traffic, and Linux 6.6+; see the README.
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 udp = "track"
 
 [[tc.rules]]
-blocklist = "outbound"
+list = "outbound"
 egress_zones = ["WAN"]

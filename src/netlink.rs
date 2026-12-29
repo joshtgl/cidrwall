@@ -1,11 +1,9 @@
 use crate::{
     blocklist::{AddressInterval, StreamStats},
-    config::{Config, Direction},
+    config::{Config, ListName},
     rules::RenderedRule,
 };
-#[cfg(feature = "native-netlink")]
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 #[cfg(feature = "native-netlink")]
@@ -13,11 +11,14 @@ use thiserror::Error;
 mod ffi;
 
 #[cfg(feature = "native-netlink")]
-const LAYOUT_MARKER: &str = "__cidrwall_layout_v2";
+const LAYOUT_MARKER: &str = "__cidrwall_layout_v3";
+/// Marks tables from before named lists, which are converted in place.
+#[cfg(feature = "native-netlink")]
+const PREVIOUS_LAYOUT_MARKER: &str = "__cidrwall_layout_v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectionGeneration {
-    pub direction: Direction,
+pub struct ListGeneration {
+    pub list: ListName,
     pub ipv4_set: String,
     pub ipv6_set: String,
     pub ipv4_intervals: u64,
@@ -27,29 +28,21 @@ pub struct DirectionGeneration {
     pub source_cidrs: u64,
 }
 
+/// The set generation each list's rules use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ActiveGenerations {
-    pub inbound: Option<DirectionGeneration>,
-    pub outbound: Option<DirectionGeneration>,
-}
+pub struct ActiveGenerations(BTreeMap<ListName, ListGeneration>);
 
 impl ActiveGenerations {
-    pub fn get(&self, direction: Direction) -> Option<&DirectionGeneration> {
-        match direction {
-            Direction::Inbound => self.inbound.as_ref(),
-            Direction::Outbound => self.outbound.as_ref(),
-        }
+    pub fn get(&self, list: &ListName) -> Option<&ListGeneration> {
+        self.0.get(list)
     }
 
-    pub fn set(&mut self, direction: Direction, generation: DirectionGeneration) {
-        match direction {
-            Direction::Inbound => self.inbound = Some(generation),
-            Direction::Outbound => self.outbound = Some(generation),
-        }
+    pub fn set(&mut self, generation: ListGeneration) {
+        self.0.insert(generation.list.clone(), generation);
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &DirectionGeneration> {
-        self.inbound.iter().chain(&self.outbound)
+    pub fn iter(&self) -> impl Iterator<Item = &ListGeneration> {
+        self.0.values()
     }
 }
 
@@ -57,14 +50,16 @@ impl ActiveGenerations {
 pub enum LayoutStatus {
     Absent,
     Current,
+    /// Written by a version without named lists. Its rules stay until the new ones replace them.
+    Previous,
     Incompatible,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Health {
     Healthy,
-    InboundDamaged,
-    OutboundDamaged,
+    /// Lists whose sets are missing or have the wrong number of elements.
+    Damaged(BTreeSet<ListName>),
     LayoutDamaged,
 }
 
@@ -93,12 +88,12 @@ pub trait Backend {
     fn begin_stage(
         &mut self,
         config: &Config,
-        direction: Direction,
-    ) -> Result<DirectionGeneration, BackendError>;
+        list: &ListName,
+    ) -> Result<ListGeneration, BackendError>;
     fn populate(
         &mut self,
         config: &Config,
-        stage: &DirectionGeneration,
+        stage: &ListGeneration,
         intervals: &[AddressInterval],
     ) -> Result<(), BackendError>;
     fn activate_initial(
@@ -107,17 +102,18 @@ pub trait Backend {
         rules: &[RenderedRule],
         active: &ActiveGenerations,
     ) -> Result<(), BackendError>;
-    fn activate_direction(
+    fn activate_list(
         &mut self,
         config: &Config,
-        direction: Direction,
-        generation: &DirectionGeneration,
+        rules: &[RenderedRule],
+        generation: &ListGeneration,
     ) -> Result<(), BackendError>;
-    fn discard(&mut self, config: &Config, stage: &DirectionGeneration)
-    -> Result<(), BackendError>;
+    fn discard(&mut self, config: &Config, stage: &ListGeneration) -> Result<(), BackendError>;
+    /// Remove everything cidrwall created that `rules` and `active` no longer use.
     fn cleanup_obsolete(
         &mut self,
         config: &Config,
+        rules: &[RenderedRule],
         active: &ActiveGenerations,
     ) -> Result<(), BackendError>;
     fn health(
@@ -141,7 +137,7 @@ pub trait Backend {
     ) -> Result<BTreeSet<String>, BackendError>;
 }
 
-pub fn apply_stats(stage: &mut DirectionGeneration, stats: StreamStats) {
+pub fn apply_stats(stage: &mut ListGeneration, stats: StreamStats) {
     stage.ipv4_intervals = stats.ipv4_intervals;
     stage.ipv6_intervals = stats.ipv6_intervals;
     stage.ipv4_boundaries = stats.ipv4_boundaries;
@@ -149,10 +145,10 @@ pub fn apply_stats(stage: &mut DirectionGeneration, stats: StreamStats) {
     stage.source_cidrs = stats.cidrs;
 }
 
-/// Packets and bytes dropped by one nftables lookup rule, read from its named counter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Packets and bytes nftables dropped for one list, read from its named counters.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropCounter {
-    pub direction: Direction,
+    pub list: ListName,
     pub family: &'static str,
     pub packets: u64,
     pub bytes: u64,
@@ -188,17 +184,13 @@ impl Backend for NftnlBackend {
     fn bootstrap(&mut self, _: &Config, _: &[RenderedRule]) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
     }
-    fn begin_stage(
-        &mut self,
-        _: &Config,
-        _: Direction,
-    ) -> Result<DirectionGeneration, BackendError> {
+    fn begin_stage(&mut self, _: &Config, _: &ListName) -> Result<ListGeneration, BackendError> {
         Err(BackendError::Disabled)
     }
     fn populate(
         &mut self,
         _: &Config,
-        _: &DirectionGeneration,
+        _: &ListGeneration,
         _: &[AddressInterval],
     ) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
@@ -211,18 +203,23 @@ impl Backend for NftnlBackend {
     ) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
     }
-    fn activate_direction(
+    fn activate_list(
         &mut self,
         _: &Config,
-        _: Direction,
-        _: &DirectionGeneration,
+        _: &[RenderedRule],
+        _: &ListGeneration,
     ) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
     }
-    fn discard(&mut self, _: &Config, _: &DirectionGeneration) -> Result<(), BackendError> {
+    fn discard(&mut self, _: &Config, _: &ListGeneration) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
     }
-    fn cleanup_obsolete(&mut self, _: &Config, _: &ActiveGenerations) -> Result<(), BackendError> {
+    fn cleanup_obsolete(
+        &mut self,
+        _: &Config,
+        _: &[RenderedRule],
+        _: &ActiveGenerations,
+    ) -> Result<(), BackendError> {
         Err(BackendError::Disabled)
     }
     fn health(&mut self, _: &Config, _: &ActiveGenerations) -> Result<Health, BackendError> {
@@ -253,12 +250,13 @@ impl Backend for NftnlBackend {
 #[cfg(feature = "native-netlink")]
 mod native {
     use super::ffi::{
-        AlignedNetlinkBuffer, CounterInfo, CounterObject, ExistingElements, ExistingSetMessage,
-        Flowtable, IntervalSet, NamedCounter, NamedLookup, NetlinkRequest, RuleFlush, SetInfo,
-        TableInfo,
+        AlignedNetlinkBuffer, ChainInfo, CounterInfo, CounterObject, ExistingElements,
+        ExistingSetMessage, Flowtable, IntervalSet, NamedCounter, NamedLookup, NetlinkRequest,
+        RuleFlush, SetInfo, TableInfo,
     };
     use super::*;
     use crate::config::Connections;
+    use crate::rules::AddressField;
     use crate::zones::Chain as RuleChain;
     use nftnl::{
         Batch, Chain, FinalizedBatch, Hook, MsgType, ProtoFamily, Rule, Table, nft_expr,
@@ -270,42 +268,60 @@ mod native {
         net::{Ipv4Addr, Ipv6Addr},
     };
 
-    const IN_DISPATCH: &CStr = c"inbound_dispatch";
-    const OUT_DISPATCH: &CStr = c"outbound_dispatch";
-    const DROP_COUNTERS: [(Direction, &str, u8); 4] = [
-        (Direction::Inbound, "ipv4", libc::NFPROTO_IPV4 as u8),
-        (Direction::Inbound, "ipv6", libc::NFPROTO_IPV6 as u8),
-        (Direction::Outbound, "ipv4", libc::NFPROTO_IPV4 as u8),
-        (Direction::Outbound, "ipv6", libc::NFPROTO_IPV6 as u8),
+    const FAMILIES: [(&str, u8); 2] = [
+        ("ipv4", libc::NFPROTO_IPV4 as u8),
+        ("ipv6", libc::NFPROTO_IPV6 as u8),
     ];
+    const ADDRESSES: [AddressField; 2] = [AddressField::Source, AddressField::Destination];
+    /// Dispatch chains of the layout before named lists.
+    const PREVIOUS_CHAINS: [&str; 2] = ["inbound_dispatch", "outbound_dispatch"];
 
-    fn drop_counter_name(direction: Direction, family: u8) -> &'static CStr {
-        let ipv4 = family as i32 == libc::NFPROTO_IPV4;
-        match (direction, ipv4) {
-            (Direction::Inbound, true) => c"inbound_ipv4_drops",
-            (Direction::Inbound, false) => c"inbound_ipv6_drops",
-            (Direction::Outbound, true) => c"outbound_ipv4_drops",
-            (Direction::Outbound, false) => c"outbound_ipv6_drops",
-        }
+    /// The chain that looks one address up in one list's sets. Its rules are the only ones that
+    /// name those sets, so a reload replaces just this chain.
+    fn dispatch_name(list: &ListName, address: AddressField) -> String {
+        format!("{list}_{}", address.name())
+    }
+
+    fn drop_counter_name(list: &ListName, address: AddressField, family: &str) -> String {
+        format!("{}_{family}_drops", dispatch_name(list, address))
+    }
+
+    /// Every list and address combination the rules look up.
+    fn dispatches(rules: &[RenderedRule]) -> BTreeSet<(&ListName, AddressField)> {
+        rules
+            .iter()
+            .map(|rule| (&rule.list, rule.address))
+            .collect()
     }
 
     pub fn drop_counters(config: &Config) -> Result<Vec<DropCounter>, BackendError> {
         let objects = counter_inventory(&config.nftables.table)?;
-        Ok(DROP_COUNTERS
-            .iter()
-            .filter_map(|(direction, family, nfproto)| {
-                let name = drop_counter_name(*direction, *nfproto).to_bytes();
-                objects
+        let mut counters = Vec::new();
+        for list in config.nftables_lists() {
+            for (family, _) in FAMILIES {
+                let names = ADDRESSES.map(|address| drop_counter_name(&list, address, family));
+                let mut found = objects
                     .iter()
-                    .find(|object| object.name.as_bytes() == name)
-                    .map(|object| DropCounter {
-                        direction: *direction,
-                        family,
-                        packets: object.packets,
-                        bytes: object.bytes,
-                    })
-            })
-            .collect())
+                    .filter(|object| names.contains(&object.name))
+                    .peekable();
+                if found.peek().is_none() {
+                    continue;
+                }
+                let (packets, bytes) = found.fold((0u64, 0u64), |(packets, bytes), object| {
+                    (
+                        packets.saturating_add(object.packets),
+                        bytes.saturating_add(object.bytes),
+                    )
+                });
+                counters.push(DropCounter {
+                    list: list.clone(),
+                    family,
+                    packets,
+                    bytes,
+                });
+            }
+        }
+        Ok(counters)
     }
 
     pub struct NftnlBackend {
@@ -331,7 +347,7 @@ mod native {
             match self.layout_status(config)? {
                 LayoutStatus::Absent => return Ok(()),
                 LayoutStatus::Incompatible => return Err(BackendError::IncompatibleLayout),
-                LayoutStatus::Current => {}
+                LayoutStatus::Current | LayoutStatus::Previous => {}
             }
             let table_name = cstring(&config.nftables.table)?;
             let table = Table::new(&table_name, ProtoFamily::Inet);
@@ -348,6 +364,8 @@ mod native {
             self.observe_generations(sets.keys());
             Ok(if sets.contains_key(LAYOUT_MARKER) {
                 LayoutStatus::Current
+            } else if sets.contains_key(PREVIOUS_LAYOUT_MARKER) {
+                LayoutStatus::Previous
             } else {
                 LayoutStatus::Incompatible
             })
@@ -360,32 +378,32 @@ mod native {
         ) -> Result<(), BackendError> {
             let table_name = cstring(&config.nftables.table)?;
             let table = Table::new(&table_name, ProtoFamily::Inet);
-            let (input, forward, output, inbound, outbound) = make_chains(config, &table);
-            let marker = interval_set::<Ipv4Addr>(c"__cidrwall_layout_v2", 90, &table);
+            let base = BaseChains::new(config, &table);
+            let dispatch = dispatch_chains(rules, &table)?;
+            let marker_name = cstring(LAYOUT_MARKER)?;
+            let marker = interval_set::<Ipv4Addr>(&marker_name, 90, &table);
             let mut batch = Batch::with_page_size(config.nftables.batch_page_bytes);
             batch.add(&table, MsgType::Add);
-            add_chain_set(&mut batch, (&input, &forward, &output, &inbound, &outbound));
+            for chain in base.iter().chain(dispatch.values()) {
+                batch.add(chain, MsgType::Add);
+            }
             batch.add(marker.as_set(), MsgType::Add);
-            add_base_rules(&mut batch, &input, &forward, &output, rules)?;
+            add_base_rules(&mut batch, &base, rules)?;
             send_and_process(&batch.finalize()).map_err(Into::into)
         }
 
         fn begin_stage(
             &mut self,
             config: &Config,
-            direction: Direction,
-        ) -> Result<DirectionGeneration, BackendError> {
+            list: &ListName,
+        ) -> Result<ListGeneration, BackendError> {
             let generation = self.next_generation;
             self.next_generation = self
                 .next_generation
                 .checked_add(1)
                 .ok_or_else(|| BackendError::InvalidName("generation counter exhausted".into()))?;
-            let prefix = match direction {
-                Direction::Inbound => "in",
-                Direction::Outbound => "out",
-            };
-            let ipv4_set = format!("{prefix}_v4_g{generation:016x}");
-            let ipv6_set = format!("{prefix}_v6_g{generation:016x}");
+            let ipv4_set = format!("{list}_v4_g{generation:016x}");
+            let ipv6_set = format!("{list}_v6_g{generation:016x}");
             let table_name = cstring(&config.nftables.table)?;
             let table = Table::new(&table_name, ProtoFamily::Inet);
             let v4_name = cstring(&ipv4_set)?;
@@ -396,8 +414,8 @@ mod native {
             batch.add(v4.as_set(), MsgType::Add);
             batch.add(v6.as_set(), MsgType::Add);
             send_and_process(&batch.finalize())?;
-            Ok(DirectionGeneration {
-                direction,
+            Ok(ListGeneration {
+                list: list.clone(),
                 ipv4_set,
                 ipv6_set,
                 ipv4_intervals: 0,
@@ -411,7 +429,7 @@ mod native {
         fn populate(
             &mut self,
             config: &Config,
-            stage: &DirectionGeneration,
+            stage: &ListGeneration,
             intervals: &[AddressInterval],
         ) -> Result<(), BackendError> {
             let Some(first) = intervals.first() else {
@@ -463,42 +481,64 @@ mod native {
             rules: &[RenderedRule],
             active: &ActiveGenerations,
         ) -> Result<(), BackendError> {
-            replace_rules(config, rules, active).map_err(Into::into)
+            replace_rules(config, rules, active)
         }
 
-        fn activate_direction(
+        fn activate_list(
             &mut self,
             config: &Config,
-            direction: Direction,
-            generation: &DirectionGeneration,
+            rules: &[RenderedRule],
+            generation: &ListGeneration,
         ) -> Result<(), BackendError> {
-            replace_dispatch(config, direction, generation).map_err(Into::into)
+            replace_dispatch(config, rules, generation)
         }
 
-        fn discard(
-            &mut self,
-            config: &Config,
-            stage: &DirectionGeneration,
-        ) -> Result<(), BackendError> {
-            delete_sets(config, [&stage.ipv4_set, &stage.ipv6_set]).map_err(Into::into)
+        fn discard(&mut self, config: &Config, stage: &ListGeneration) -> Result<(), BackendError> {
+            remove_objects(
+                config,
+                &[],
+                &[],
+                &[stage.ipv4_set.clone(), stage.ipv6_set.clone()],
+            )
         }
 
         fn cleanup_obsolete(
             &mut self,
             config: &Config,
+            rules: &[RenderedRule],
             active: &ActiveGenerations,
         ) -> Result<(), BackendError> {
-            let keep: BTreeSet<&str> = active
-                .iter()
-                .flat_map(|generation| [generation.ipv4_set.as_str(), generation.ipv6_set.as_str()])
-                .collect();
-            let sets = set_inventory(&config.nftables.table)?;
-            let obsolete: Vec<String> = sets
-                .keys()
-                .filter(|name| is_generation(name) && !keep.contains(name.as_str()))
-                .cloned()
-                .collect();
-            delete_sets(config, obsolete.iter()).map_err(Into::into)
+            let table = &config.nftables.table;
+            let mut keep = BTreeSet::new();
+            for (list, address) in dispatches(rules) {
+                keep.insert(dispatch_name(list, address));
+                keep.extend(FAMILIES.map(|(name, _)| drop_counter_name(list, address, name)));
+            }
+            for generation in active.iter() {
+                keep.extend([generation.ipv4_set.clone(), generation.ipv6_set.clone()]);
+            }
+            let obsolete =
+                |name: &String, owned: fn(&str) -> bool| owned(name) && !keep.contains(name);
+            remove_objects(
+                config,
+                &chain_inventory(table)?
+                    .into_iter()
+                    .filter(|name| obsolete(name, is_dispatch))
+                    .collect::<Vec<_>>(),
+                &counter_inventory(table)?
+                    .into_iter()
+                    .map(|counter| counter.name)
+                    .filter(|name| obsolete(name, is_drop_counter))
+                    .collect::<Vec<_>>(),
+                &set_inventory(table)?
+                    .into_keys()
+                    .filter(|name| {
+                        obsolete(name, |name| {
+                            generation_family(name).is_some() || name == PREVIOUS_LAYOUT_MARKER
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
         }
 
         fn health(
@@ -537,28 +577,31 @@ mod native {
                     (false, true)
                 }
             };
-            let inspect_direction = |value: Option<&DirectionGeneration>| {
-                let Some(value) = value else {
-                    return (false, false);
-                };
-                let ipv4 = inspect(&value.ipv4_set, value.ipv4_intervals);
-                let ipv6 = inspect(&value.ipv6_set, value.ipv6_intervals);
-                (ipv4.0 || ipv6.0, ipv4.1 || ipv6.1)
-            };
-            let inbound = inspect_direction(active.inbound.as_ref());
-            let outbound = inspect_direction(active.outbound.as_ref());
-            if (inbound.1 || outbound.1) && !self.warned_missing_counts {
+            let mut damaged = BTreeSet::new();
+            let mut unavailable = false;
+            for value in active.iter() {
+                for (name, expected) in [
+                    (&value.ipv4_set, value.ipv4_intervals),
+                    (&value.ipv6_set, value.ipv6_intervals),
+                ] {
+                    let (bad, unknown) = inspect(name, expected);
+                    if bad {
+                        damaged.insert(value.list.clone());
+                    }
+                    unavailable |= unknown;
+                }
+            }
+            if unavailable && !self.warned_missing_counts {
                 log::warn!(
                     "kernel does not report nftables set element counts; reconciliation will verify set presence but cannot detect element-count mismatches"
                 );
                 self.warned_missing_counts = true;
             }
-            match (inbound.0, outbound.0) {
-                (false, false) => Ok(Health::Healthy),
-                (true, false) => Ok(Health::InboundDamaged),
-                (false, true) => Ok(Health::OutboundDamaged),
-                (true, true) => Ok(Health::LayoutDamaged),
-            }
+            Ok(if damaged.is_empty() {
+                Health::Healthy
+            } else {
+                Health::Damaged(damaged)
+            })
         }
 
         fn repair_rules(
@@ -567,7 +610,7 @@ mod native {
             rules: &[RenderedRule],
             active: &ActiveGenerations,
         ) -> Result<(), BackendError> {
-            replace_rules(config, rules, active).map_err(Into::into)
+            replace_rules(config, rules, active)
         }
 
         fn flowtable_conflicts(
@@ -605,53 +648,65 @@ mod native {
         IntervalSet::new(name, id, table)
     }
 
-    fn make_chains<'a>(
-        config: &Config,
-        table: &'a Table,
-    ) -> (Chain<'a>, Chain<'a>, Chain<'a>, Chain<'a>, Chain<'a>) {
-        let mut input = Chain::new(c"input", table);
-        input.set_hook(Hook::In, config.nftables.priority);
-        let mut forward = Chain::new(c"forward", table);
-        forward.set_hook(Hook::Forward, config.nftables.priority);
-        let mut output = Chain::new(c"output", table);
-        output.set_hook(Hook::Out, config.nftables.priority);
-        let inbound = Chain::new(IN_DISPATCH, table);
-        let outbound = Chain::new(OUT_DISPATCH, table);
-        (input, forward, output, inbound, outbound)
+    struct BaseChains<'a> {
+        input: Chain<'a>,
+        forward: Chain<'a>,
+        output: Chain<'a>,
     }
 
-    fn add_chain_set(
-        batch: &mut Batch,
-        chains: (&Chain<'_>, &Chain<'_>, &Chain<'_>, &Chain<'_>, &Chain<'_>),
-    ) {
-        for chain in [chains.0, chains.1, chains.2, chains.3, chains.4] {
-            batch.add(chain, MsgType::Add);
+    impl<'a> BaseChains<'a> {
+        fn new(config: &Config, table: &'a Table) -> Self {
+            let hooked = |name, hook| {
+                let mut chain = Chain::new(name, table);
+                chain.set_hook(hook, config.nftables.priority);
+                chain
+            };
+            Self {
+                input: hooked(c"input", Hook::In),
+                forward: hooked(c"forward", Hook::Forward),
+                output: hooked(c"output", Hook::Out),
+            }
+        }
+
+        fn iter(&self) -> impl Iterator<Item = &Chain<'a>> {
+            [&self.input, &self.forward, &self.output].into_iter()
+        }
+
+        fn get(&self, chain: RuleChain) -> &Chain<'a> {
+            match chain {
+                RuleChain::Input => &self.input,
+                RuleChain::Forward => &self.forward,
+                RuleChain::Output => &self.output,
+            }
         }
     }
 
-    fn base_chain<'a>(
-        spec: &RenderedRule,
-        input: &'a Chain<'a>,
-        forward: &'a Chain<'a>,
-        output: &'a Chain<'a>,
-    ) -> &'a Chain<'a> {
-        match spec.chain {
-            RuleChain::Input => input,
-            RuleChain::Forward => forward,
-            RuleChain::Output => output,
-        }
+    fn dispatch_chains<'rules, 'table>(
+        rules: &'rules [RenderedRule],
+        table: &'table Table,
+    ) -> Result<BTreeMap<(&'rules ListName, AddressField), Chain<'table>>, BackendError> {
+        dispatches(rules)
+            .into_iter()
+            .map(|(list, address)| {
+                let name = cstring(&dispatch_name(list, address))?;
+                Ok(((list, address), Chain::new(&name, table)))
+            })
+            .collect()
     }
 
     fn add_base_rules(
         batch: &mut Batch,
-        input: &Chain<'_>,
-        forward: &Chain<'_>,
-        output: &Chain<'_>,
+        base: &BaseChains<'_>,
         rules: &[RenderedRule],
     ) -> Result<(), BackendError> {
         use nftnl::expr::{InterfaceName, Verdict};
-        for spec in rules {
-            let chain = base_chain(spec, input, forward, output);
+        // Rules that drop everything come first: the neighbour discovery a `new` rule accepts
+        // must still be dropped when it comes from another list.
+        let (all, new): (Vec<_>, Vec<_>) = rules
+            .iter()
+            .partition(|rule| rule.connections == Connections::All);
+        for spec in all.into_iter().chain(new) {
+            let chain = base.get(spec.chain);
             if spec.connections == Connections::New && spec.chain == RuleChain::Input {
                 add_neighbour_discovery(batch, chain, spec.ingress.as_deref())?;
             }
@@ -667,12 +722,8 @@ mod native {
             if spec.connections == Connections::New {
                 add_not_established(&mut rule);
             }
-            let target = match spec.direction {
-                Direction::Inbound => IN_DISPATCH,
-                Direction::Outbound => OUT_DISPATCH,
-            };
             rule.add_expr(&Verdict::Jump {
-                chain: target.to_owned(),
+                chain: cstring(&dispatch_name(&spec.list, spec.address))?,
             });
             batch.add(&rule, MsgType::Add);
         }
@@ -721,49 +772,48 @@ mod native {
     fn add_dispatch_rules(
         batch: &mut Batch,
         chain: &Chain<'_>,
-        generation: &DirectionGeneration,
-        direction: Direction,
+        generation: &ListGeneration,
+        address: AddressField,
     ) -> Result<(), BackendError> {
-        let v4_name = cstring(&generation.ipv4_set)?;
-        let v6_name = cstring(&generation.ipv6_set)?;
-        for family in [libc::NFPROTO_IPV4 as u8, libc::NFPROTO_IPV6 as u8] {
-            let counter =
-                CounterObject::new(drop_counter_name(direction, family), chain.get_table());
-            batch.add(&counter, MsgType::Add);
+        for ((name, family), set) in FAMILIES
+            .into_iter()
+            .zip([&generation.ipv4_set, &generation.ipv6_set])
+        {
+            let counter = cstring(&drop_counter_name(&generation.list, address, name))?;
+            batch.add(
+                &CounterObject::new(&counter, chain.get_table()),
+                MsgType::Add,
+            );
+            add_lookup_rule(batch, chain, address, &cstring(set)?, &counter, family);
         }
-        add_lookup_rule(batch, chain, direction, &v4_name, libc::NFPROTO_IPV4 as u8);
-        add_lookup_rule(batch, chain, direction, &v6_name, libc::NFPROTO_IPV6 as u8);
         Ok(())
     }
 
     fn add_lookup_rule(
         batch: &mut Batch,
         chain: &Chain<'_>,
-        direction: Direction,
+        address: AddressField,
         set_name: &CStr,
+        counter: &CStr,
         family: u8,
     ) {
         use nftnl::expr::{Ipv4HeaderField, Ipv6HeaderField, NetworkHeaderField, Payload};
         let mut rule = Rule::new(chain);
         rule.add_expr(&nft_expr!(meta nfproto));
         rule.add_expr(&nft_expr!(cmp == family));
-        let field = match (family as i32, direction) {
-            (libc::NFPROTO_IPV4, Direction::Inbound) => {
-                Payload::Network(NetworkHeaderField::Ipv4(Ipv4HeaderField::Saddr))
+        let field = match (family as i32, address) {
+            (libc::NFPROTO_IPV4, AddressField::Source) => {
+                NetworkHeaderField::Ipv4(Ipv4HeaderField::Saddr)
             }
-            (libc::NFPROTO_IPV4, Direction::Outbound) => {
-                Payload::Network(NetworkHeaderField::Ipv4(Ipv4HeaderField::Daddr))
+            (libc::NFPROTO_IPV4, AddressField::Destination) => {
+                NetworkHeaderField::Ipv4(Ipv4HeaderField::Daddr)
             }
-            (_, Direction::Inbound) => {
-                Payload::Network(NetworkHeaderField::Ipv6(Ipv6HeaderField::Saddr))
-            }
-            (_, Direction::Outbound) => {
-                Payload::Network(NetworkHeaderField::Ipv6(Ipv6HeaderField::Daddr))
-            }
+            (_, AddressField::Source) => NetworkHeaderField::Ipv6(Ipv6HeaderField::Saddr),
+            (_, AddressField::Destination) => NetworkHeaderField::Ipv6(Ipv6HeaderField::Daddr),
         };
-        rule.add_expr(&field);
+        rule.add_expr(&Payload::Network(field));
         rule.add_expr(&NamedLookup::new(set_name));
-        rule.add_expr(&NamedCounter::new(drop_counter_name(direction, family)));
+        rule.add_expr(&NamedCounter::new(counter));
         rule.add_expr(&nft_expr!(verdict drop));
         batch.add(&rule, MsgType::Add);
     }
@@ -772,80 +822,104 @@ mod native {
         config: &Config,
         rules: &[RenderedRule],
         active: &ActiveGenerations,
-    ) -> io::Result<()> {
-        let table_name = CString::new(config.nftables.table.as_str())
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
+    ) -> Result<(), BackendError> {
+        let table_name = cstring(&config.nftables.table)?;
         let table = Table::new(&table_name, ProtoFamily::Inet);
-        let (input, forward, output, inbound, outbound) = make_chains(config, &table);
+        let base = BaseChains::new(config, &table);
+        let dispatch = dispatch_chains(rules, &table)?;
         let mut batch = Batch::with_page_size(config.nftables.batch_page_bytes);
-        add_chain_set(&mut batch, (&input, &forward, &output, &inbound, &outbound));
-        for chain in [&input, &forward, &output, &inbound, &outbound] {
+        for chain in base.iter().chain(dispatch.values()) {
+            batch.add(chain, MsgType::Add);
             batch.add(&RuleFlush::new(chain), MsgType::Del);
         }
-        add_base_rules(&mut batch, &input, &forward, &output, rules).map_err(io::Error::other)?;
-        if let Some(generation) = &active.inbound {
-            add_dispatch_rules(&mut batch, &inbound, generation, Direction::Inbound)
-                .map_err(io::Error::other)?;
+        add_base_rules(&mut batch, &base, rules)?;
+        for ((list, address), chain) in &dispatch {
+            if let Some(generation) = active.get(list) {
+                add_dispatch_rules(&mut batch, chain, generation, *address)?;
+            }
         }
-        if let Some(generation) = &active.outbound {
-            add_dispatch_rules(&mut batch, &outbound, generation, Direction::Outbound)
-                .map_err(io::Error::other)?;
-        }
-        send_and_process(&batch.finalize())
+        send_and_process(&batch.finalize())?;
+        Ok(())
     }
 
     fn replace_dispatch(
         config: &Config,
-        direction: Direction,
-        generation: &DirectionGeneration,
-    ) -> io::Result<()> {
-        let table_name = CString::new(config.nftables.table.as_str())
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        rules: &[RenderedRule],
+        generation: &ListGeneration,
+    ) -> Result<(), BackendError> {
+        let table_name = cstring(&config.nftables.table)?;
         let table = Table::new(&table_name, ProtoFamily::Inet);
-        let name = match direction {
-            Direction::Inbound => IN_DISPATCH,
-            Direction::Outbound => OUT_DISPATCH,
-        };
-        let chain = Chain::new(name, &table);
         let mut batch = Batch::with_page_size(config.nftables.batch_page_bytes);
-        batch.add(&chain, MsgType::Add);
-        batch.add(&RuleFlush::new(&chain), MsgType::Del);
-        add_dispatch_rules(&mut batch, &chain, generation, direction).map_err(io::Error::other)?;
-        send_and_process(&batch.finalize())
+        for ((list, address), chain) in dispatch_chains(rules, &table)? {
+            if *list != generation.list {
+                continue;
+            }
+            batch.add(&chain, MsgType::Add);
+            batch.add(&RuleFlush::new(&chain), MsgType::Del);
+            add_dispatch_rules(&mut batch, &chain, generation, address)?;
+        }
+        send_and_process(&batch.finalize())?;
+        Ok(())
     }
 
-    fn delete_sets<'a>(
+    /// Delete unused chains, counters and sets. Chains go first because their rules refer to
+    /// the others.
+    fn remove_objects(
         config: &Config,
-        names: impl IntoIterator<Item = &'a String>,
-    ) -> io::Result<()> {
-        let table_name = CString::new(config.nftables.table.as_str())
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        let table = Table::new(&table_name, ProtoFamily::Inet);
-        let names: Vec<CString> = names
-            .into_iter()
-            .map(|name| CString::new(name.as_str()))
-            .collect::<Result<_, _>>()
-            .map_err(|_| io::ErrorKind::InvalidInput)?;
-        if names.is_empty() {
+        chains: &[String],
+        counters: &[String],
+        sets: &[String],
+    ) -> Result<(), BackendError> {
+        if chains.is_empty() && counters.is_empty() && sets.is_empty() {
             return Ok(());
         }
+        let table_name = cstring(&config.nftables.table)?;
+        let table = Table::new(&table_name, ProtoFamily::Inet);
         let mut batch = Batch::with_page_size(config.nftables.batch_page_bytes);
-        for name in &names {
-            if name.to_bytes().windows(4).any(|part| part == b"_v6_") {
-                let set = IntervalSet::<Ipv6Addr>::existing(name, &table);
+        for name in chains {
+            let chain = Chain::new(&cstring(name)?, &table);
+            batch.add(&RuleFlush::new(&chain), MsgType::Del);
+            batch.add(&chain, MsgType::Del);
+        }
+        for name in counters {
+            batch.add(&CounterObject::new(&cstring(name)?, &table), MsgType::Del);
+        }
+        for name in sets {
+            let name = cstring(name)?;
+            if generation_family(&name.to_string_lossy()) == Some(libc::NFPROTO_IPV6 as u8) {
+                let set = IntervalSet::<Ipv6Addr>::existing(&name, &table);
                 batch.add(&ExistingSetMessage::new(set.as_set()), MsgType::Del);
             } else {
-                let set = IntervalSet::<Ipv4Addr>::existing(name, &table);
+                let set = IntervalSet::<Ipv4Addr>::existing(&name, &table);
                 batch.add(&ExistingSetMessage::new(set.as_set()), MsgType::Del);
             }
         }
-        send_and_process(&batch.finalize())
+        send_and_process(&batch.finalize())?;
+        Ok(())
     }
 
-    fn is_generation(name: &str) -> bool {
-        ["in_v4_g", "in_v6_g", "out_v4_g", "out_v6_g"]
+    /// The address family of a set made by `begin_stage`; `None` for any other name.
+    fn generation_family(name: &str) -> Option<u8> {
+        let (rest, generation) = name.rsplit_once("_g")?;
+        u64::from_str_radix(generation, 16).ok()?;
+        match rest.rsplit_once('_')?.1 {
+            "v4" => Some(libc::NFPROTO_IPV4 as u8),
+            "v6" => Some(libc::NFPROTO_IPV6 as u8),
+            _ => None,
+        }
+    }
+
+    fn is_dispatch(name: &str) -> bool {
+        PREVIOUS_CHAINS.contains(&name)
+            || name
+                .rsplit_once('_')
+                .is_some_and(|(_, address)| ADDRESSES.iter().any(|known| known.name() == address))
+    }
+
+    fn is_drop_counter(name: &str) -> bool {
+        FAMILIES
             .iter()
-            .any(|prefix| name.starts_with(prefix))
+            .any(|(family, _)| name.ends_with(&format!("_{family}_drops")))
     }
 
     fn send_and_process(batch: &FinalizedBatch) -> io::Result<()> {
@@ -884,6 +958,28 @@ mod native {
         }
         let request = NetlinkRequest::table_dump(1)?;
         dump(request, collect, (BTreeSet::new(), None)).map(|state| state.0)
+    }
+
+    fn chain_inventory(table: &str) -> io::Result<BTreeSet<String>> {
+        fn collect(
+            message: &libc::nlmsghdr,
+            state: &mut (String, BTreeSet<String>, Option<io::Error>),
+        ) -> libc::c_int {
+            match ChainInfo::parse(message).and_then(|chain| Ok((chain.table()?, chain.name()?))) {
+                Ok((table, name)) => {
+                    if table == state.0 {
+                        state.1.insert(name);
+                    }
+                    mnl::mnl_sys::MNL_CB_OK
+                }
+                Err(error) => {
+                    state.2 = Some(error);
+                    mnl::mnl_sys::MNL_CB_ERROR
+                }
+            }
+        }
+        let request = NetlinkRequest::chain_dump(1)?;
+        dump(request, collect, (table.to_owned(), BTreeSet::new(), None)).map(|state| state.1)
     }
 
     fn set_inventory(table: &str) -> io::Result<BTreeMap<String, Option<u32>>> {
@@ -950,7 +1046,7 @@ mod native {
             self.1.take()
         }
     }
-    impl DumpState for (String, BTreeMap<String, Option<u32>>, Option<io::Error>) {
+    impl<T> DumpState for (String, T, Option<io::Error>) {
         fn take_error(&mut self) -> Option<io::Error> {
             self.2.take()
         }
@@ -1037,6 +1133,33 @@ mod native {
     mod tests {
         use super::*;
         use std::io::{BufReader, BufWriter, Write};
+        #[test]
+        fn recognizes_only_objects_cidrwall_makes() {
+            let v4 = Some(libc::NFPROTO_IPV4 as u8);
+            let v6 = Some(libc::NFPROTO_IPV6 as u8);
+            for (name, family) in [
+                ("hostile_v4_g000000000000000a", v4),
+                ("hostile_v6_g000000000000000a", v6),
+                ("in_v6_g0000000000000001", v6),
+                // A list may itself be called after a family.
+                ("a_v6_b_v4_g0000000000000001", v4),
+                ("mine_v4", None),
+                ("my_group", None),
+                (LAYOUT_MARKER, None),
+            ] {
+                assert_eq!(generation_family(name), family, "{name}");
+            }
+            let list = "a_source".parse().unwrap();
+            for address in ADDRESSES {
+                assert!(is_dispatch(&dispatch_name(&list, address)));
+                assert!(is_drop_counter(&drop_counter_name(&list, address, "ipv6")));
+            }
+            assert!(is_dispatch("inbound_dispatch") && is_drop_counter("inbound_ipv4_drops"));
+            for name in ["input", "forward", "output", "mine"] {
+                assert!(!is_dispatch(name) && !is_drop_counter(name), "{name}");
+            }
+        }
+
         #[test]
         fn bounded_chunk_serialization_spans_pages() {
             let table = Table::new(c"page-test", ProtoFamily::Inet);
@@ -1134,7 +1257,7 @@ pub mod test_backend {
         pub health: Option<Health>,
         pub health_sequence: VecDeque<Health>,
         pub repairs: usize,
-        pub activations: Vec<Direction>,
+        pub activations: Vec<ListName>,
         pub cleanups: Vec<ActiveGenerations>,
         pub flowtable_interfaces: BTreeSet<String>,
         pub hardware_flowtable_interfaces: BTreeSet<String>,
@@ -1155,11 +1278,11 @@ pub mod test_backend {
         fn begin_stage(
             &mut self,
             _: &Config,
-            direction: Direction,
-        ) -> Result<DirectionGeneration, BackendError> {
+            list: &ListName,
+        ) -> Result<ListGeneration, BackendError> {
             self.generation += 1;
-            Ok(DirectionGeneration {
-                direction,
+            Ok(ListGeneration {
+                list: list.clone(),
                 ipv4_set: format!("v4-{}", self.generation),
                 ipv6_set: format!("v6-{}", self.generation),
                 ipv4_intervals: 0,
@@ -1172,7 +1295,7 @@ pub mod test_backend {
         fn populate(
             &mut self,
             _: &Config,
-            _: &DirectionGeneration,
+            _: &ListGeneration,
             intervals: &[AddressInterval],
         ) -> Result<(), BackendError> {
             self.chunks
@@ -1194,26 +1317,27 @@ pub mod test_backend {
             self.active = Some(active.clone());
             Ok(())
         }
-        fn activate_direction(
+        fn activate_list(
             &mut self,
             _: &Config,
-            direction: Direction,
-            generation: &DirectionGeneration,
+            _: &[RenderedRule],
+            generation: &ListGeneration,
         ) -> Result<(), BackendError> {
             if std::mem::take(&mut self.fail_next) {
                 return Err(std::io::Error::other("injected activation error").into());
             }
             let active = self.active.as_mut().unwrap();
-            active.set(direction, generation.clone());
-            self.activations.push(direction);
+            active.set(generation.clone());
+            self.activations.push(generation.list.clone());
             Ok(())
         }
-        fn discard(&mut self, _: &Config, _: &DirectionGeneration) -> Result<(), BackendError> {
+        fn discard(&mut self, _: &Config, _: &ListGeneration) -> Result<(), BackendError> {
             Ok(())
         }
         fn cleanup_obsolete(
             &mut self,
             _: &Config,
+            _: &[RenderedRule],
             active: &ActiveGenerations,
         ) -> Result<(), BackendError> {
             self.cleanups.push(active.clone());
@@ -1223,7 +1347,7 @@ pub mod test_backend {
             Ok(self
                 .health_sequence
                 .pop_front()
-                .or(self.health)
+                .or_else(|| self.health.clone())
                 .unwrap_or(Health::Healthy))
         }
         fn repair_rules(

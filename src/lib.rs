@@ -3,6 +3,8 @@ pub mod config;
 #[cfg(any(feature = "xdp", feature = "tc"))]
 pub mod counters;
 pub mod daemon;
+#[cfg(any(feature = "xdp", feature = "tc"))]
+mod ebpf_lists;
 pub mod metrics;
 pub mod netlink;
 pub mod rules;

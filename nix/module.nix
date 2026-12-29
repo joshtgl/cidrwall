@@ -29,10 +29,10 @@ in
       '';
       example = lib.literalExpression ''
         {
-          files = { inbound = "/var/lib/blockmerge/output/inbound.txt"; outbound = "/var/lib/blockmerge/output/outbound.txt"; };
+          lists = { inbound = "/var/lib/blockmerge/output/inbound.txt"; outbound = "/var/lib/blockmerge/output/outbound.txt"; };
           zones = { WAN = [ "wan0" ]; LOCAL = { interfaces = [ ]; local = true; }; };
-          xdp.rules = [ { blocklist = "inbound"; ingress_zones = [ "WAN" ]; connections = "new"; udp = "track"; } ];
-          tc.rules = [ { blocklist = "outbound"; egress_zones = [ "WAN" ]; } ];
+          xdp.rules = [ { list = "inbound"; ingress_zones = [ "WAN" ]; connections = "new"; udp = "track"; } ];
+          tc.rules = [ { list = "outbound"; egress_zones = [ "WAN" ]; } ];
         }
       '';
     };
@@ -41,13 +41,13 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       example = [ "blockmerge.service" ];
-      description = "Units that produce the blocklist files and must start first.";
+      description = "Units that produce the list files and must start first.";
     };
 
     readPaths = lib.mkOption {
       type = lib.types.listOf lib.types.path;
       default = [ ];
-      description = "Directories containing the blocklist files, made readable inside the sandbox.";
+      description = "Directories containing the list files, made readable inside the sandbox.";
     };
   };
 

@@ -3,17 +3,18 @@
 use crate::harness::*;
 use std::{thread, time::Duration};
 
-const XDP_READY: &str = "activated XDP blocklist: reason=startup";
-const NFT_READY: &str = "activated blocklist generations: reason=startup";
+const XDP_READY: &str = "activated XDP lists: reason=startup";
+const NFT_READY: &str = "activated all nftables lists: reason=startup";
 const ATTACHED: &str = "attached TCX: interface=wan0";
 
 const NFT_RULES: &str = r#"
 [[rules.input]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 [[rules.forward]]
-blocklist = "inbound"
+list = "inbound"
+match = "source"
 ingress_zones = ["WAN"]
 egress_zones = ["LAN"]
 connections = "new"
@@ -29,7 +30,7 @@ ipv4_max_entries = 1024
 ipv6_max_entries = 1024
 {settings}
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
 udp = "{udp}"
@@ -137,8 +138,8 @@ fn xdp_leaving_udp_to_nftables() {
     assert_unlisted_host_is_unaffected(&net);
     assert_works_behind_masquerade(&net);
     // XDP takes TCP and ping, so what nftables dropped is the UDP it was left.
-    assert!(net.packets("xdp", "inbound", "wan0", "ipv4", "drop") > 0);
-    assert!(net.packets("nftables", "inbound", "", "ipv4", "drop") > 0);
+    assert!(net.packets("xdp", "wan0", "ipv4", "drop") > 0);
+    assert!(net.list_drops("nftables", "inbound", "ipv4") > 0);
 }
 
 #[test]
@@ -247,7 +248,7 @@ fn interfaces_keep_their_own_filter() {
     let rules = xdp("", "track")
         + r#"
 [[xdp.rules]]
-blocklist = "inbound"
+list = "inbound"
 ingress_zones = ["LAN"]
 "#;
     let _daemon = net.start(&net.config("mixed", &rules), XDP_READY);

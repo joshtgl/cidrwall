@@ -40,13 +40,79 @@ pub const fn counter_index(family: Family, dropped: bool) -> usize {
     family as usize * 2 + dropped as usize
 }
 
-/// Per-interface XDP filtering modes. An interface without an entry uses [`MODE_ALL`].
-pub const MODE_ALL: u32 = 0;
-/// Block new connections; decide UDP and other stateless protocols from tracked flows.
-pub const MODE_NEW_TRACK: u32 = 1;
-/// Block new connections; leave UDP and other stateless protocols to nftables.
-pub const MODE_NEW_NFTABLES: u32 = 2;
-pub const MAX_MODE_INTERFACES: u32 = 1024;
+/// Lists one trie can tell apart: one bit each in the value it stores for a prefix.
+pub const MAX_LISTS: u32 = u8::BITS;
+/// Interfaces with their own policy, counted once for each slot.
+pub const MAX_POLICIES: u32 = 1024 * SLOT_COUNT;
+
+/// Policies belong to a slot, so the lists' bits and their meaning always change together.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PolicyKey {
+    pub ifindex: u32,
+    pub slot: u32,
+}
+
+/// What one interface does with packets from each list, as masks of list bits.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Policy {
+    /// Drop every packet.
+    pub all: u8,
+    /// Drop new connections; decide UDP and other stateless protocols from tracked flows.
+    pub track: u8,
+    /// Drop new connections; leave UDP and other stateless protocols to nftables.
+    pub nftables: u8,
+    pub reserved: u8,
+}
+
+/// The filter for one packet, with the lists that asked for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// No rule on this interface uses the address's lists.
+    None,
+    All {
+        lists: u8,
+    },
+    New {
+        /// Every list that blocks new connections.
+        lists: u8,
+        /// Those that also decide stateless protocols from tracked flows.
+        track: u8,
+    },
+}
+
+impl Policy {
+    /// Used when an interface has no policy: everything listed is dropped.
+    pub const STRICTEST: Self = Self {
+        all: u8::MAX,
+        track: 0,
+        nftables: 0,
+        reserved: 0,
+    };
+
+    /// The strictest rule wins for an address on several lists.
+    #[inline(always)]
+    pub const fn filter(self, listed: u8) -> Filter {
+        let all = self.all & listed;
+        if all != 0 {
+            return Filter::All { lists: all };
+        }
+        let track = self.track & listed;
+        let lists = track | self.nftables & listed;
+        if lists == 0 {
+            Filter::None
+        } else {
+            Filter::New { lists, track }
+        }
+    }
+}
+
+/// The first list in a mask, which is the one a drop is counted for.
+#[inline(always)]
+pub const fn first_list(lists: u8) -> u32 {
+    lists.trailing_zeros()
+}
 
 pub const DEFAULT_FLOW_ENTRIES: u32 = 65_536;
 
@@ -99,6 +165,10 @@ unsafe impl aya::Pod for Control {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for Counters {}
 #[cfg(feature = "user")]
+unsafe impl aya::Pod for PolicyKey {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Policy {}
+#[cfg(feature = "user")]
 unsafe impl aya::Pod for packet::FlowKey {}
 
 #[cfg(test)]
@@ -116,5 +186,42 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|value| *value));
+    }
+
+    #[test]
+    fn the_strictest_rule_wins_for_every_policy_and_mask() {
+        // Three lists cover every way they can be combined.
+        for bits in 0..1u16 << 9 {
+            let part = |shift: u16| (bits >> shift) as u8 & 7;
+            let policy = Policy {
+                all: part(0),
+                track: part(3),
+                nftables: part(6),
+                reserved: 0,
+            };
+            for listed in 0..8 {
+                let on = |lists: u8| lists & listed != 0;
+                let filter = policy.filter(listed);
+                match filter {
+                    Filter::All { lists } => assert_eq!(lists, policy.all & listed),
+                    Filter::New { lists, track } => {
+                        assert!(!on(policy.all));
+                        assert_eq!(lists, (policy.track | policy.nftables) & listed);
+                        assert_eq!(track, policy.track & listed);
+                    }
+                    Filter::None => {}
+                }
+                assert_eq!(
+                    filter == Filter::None,
+                    !on(policy.all | policy.track | policy.nftables)
+                );
+            }
+        }
+        assert_eq!(
+            Policy::STRICTEST.filter(1),
+            Filter::All { lists: 1 },
+            "maps pinned by older versions mark every address with 1"
+        );
+        assert_eq!(first_list(0b0110), 1);
     }
 }

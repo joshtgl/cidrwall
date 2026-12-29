@@ -15,6 +15,8 @@ use std::{collections::BTreeSet, path::Path};
 
 pub const COUNTERS: &str = "COUNTERS";
 pub const COUNTERS_UNKNOWN: &str = "COUNTERS_UNKNOWN";
+/// Drops by list, indexed by the list's bit.
+pub const LIST_DROPS: &str = "LIST_DROPS";
 
 const BPF_NOEXIST: u64 = 1;
 const E2BIG: i32 = 7;
@@ -49,9 +51,7 @@ impl CounterMaps {
 
     /// Create a zeroed entry for `ifindex`, keeping counts already pinned for it.
     fn track(&mut self, ifindex: u32) -> Result<()> {
-        let cpus = nr_cpus().map_err(|(_, error)| error)?.get() as usize;
-        let zeroed = PerCpuValues::try_from(vec![Counters::default(); cpus])?;
-        match self.counters.insert(&ifindex, zeroed, BPF_NOEXIST) {
+        match self.counters.insert(&ifindex, zeroed()?, BPF_NOEXIST) {
             Ok(()) => Ok(()),
             Err(error) if errno(&error) == Some(EEXIST) => Ok(()),
             Err(error) if errno(&error) == Some(E2BIG) => {
@@ -95,6 +95,20 @@ pub fn read_pinned(pin_path: &Path) -> Result<Vec<(Option<u32>, Counters)>> {
     }
     totals.push((None, sum(&unknown.get(&0, 0)?)));
     Ok(totals)
+}
+
+/// Totals for the first `count` lists, summed across CPUs.
+pub fn read_list_drops(pin_path: &Path, count: usize) -> Result<Vec<Counters>> {
+    let map = MapData::from_pin(pin_path.join(LIST_DROPS))?;
+    let drops = PerCpuArray::<_, Counters>::try_from(Map::PerCpuArray(map))?;
+    (0..count as u32)
+        .map(|index| Ok(sum(&drops.get(&index, 0)?)))
+        .collect()
+}
+
+pub fn zeroed() -> Result<PerCpuValues<Counters>> {
+    let cpus = nr_cpus().map_err(|(_, error)| error)?.get() as usize;
+    Ok(PerCpuValues::try_from(vec![Counters::default(); cpus])?)
 }
 
 fn sum(values: &PerCpuValues<Counters>) -> Counters {
