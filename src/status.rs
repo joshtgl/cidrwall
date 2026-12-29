@@ -199,6 +199,7 @@ mod tests {
         metrics.apply_failed(Engine::Nftables, Direction::Outbound);
         metrics.reconcile_failed();
         let sample = Sample {
+            flow_events: Vec::new(),
             state: crate::metrics::state(&metrics),
             packets: vec![
                 packet(Engine::Xdp, Direction::Inbound, "wan0", "drop", 5),
@@ -250,6 +251,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("status.json");
         let sample = Sample {
+            flow_events: Vec::new(),
             state: crate::metrics::state(&Metrics::default()),
             packets: Vec::new(),
             failed: Vec::new(),

@@ -1,7 +1,5 @@
 #[cfg(feature = "tc")]
 use crate::tc::TcManager;
-#[cfg(feature = "xdp")]
-use crate::xdp::XdpManager;
 use crate::{
     blocklist,
     config::{Config, Direction, open_blocklist},
@@ -13,6 +11,8 @@ use crate::{
     rules::{RenderedRule, render},
     status,
 };
+#[cfg(feature = "xdp")]
+use crate::{config::XdpFilter, xdp::XdpManager};
 use anyhow::{Context, Result, bail};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -38,6 +38,9 @@ pub struct Daemon<B> {
     xdp: Option<XdpManager>,
     #[cfg(feature = "xdp")]
     xdp_started: bool,
+    /// Interfaces whose outgoing flows XDP tracks.
+    #[cfg(feature = "xdp")]
+    xdp_tracked: BTreeSet<String>,
     #[cfg(feature = "tc")]
     tc: Option<TcManager>,
     #[cfg(feature = "tc")]
@@ -65,13 +68,20 @@ impl<B: Backend> Daemon<B> {
             check_tc_flowtables(&config, &mut backend, &tc_protected)?;
         }
         #[cfg(feature = "xdp")]
+        let xdp_filters = config.resolve_xdp_filters(&zones)?;
+        #[cfg(feature = "xdp")]
+        let xdp_tracked: BTreeSet<_> = xdp_filters
+            .iter()
+            .filter(|(_, filter)| **filter == XdpFilter::NewTracked)
+            .map(|(interface, _)| interface.clone())
+            .collect();
+        #[cfg(feature = "xdp")]
+        check_tracked_flowtables(&config, &mut backend, &xdp_tracked)?;
+        #[cfg(feature = "xdp")]
         let xdp = if config.xdp.rules.is_empty() {
             None
         } else {
-            Some(XdpManager::new(
-                &config,
-                config.resolve_xdp_interfaces(&zones)?,
-            )?)
+            Some(XdpManager::new(&config, xdp_filters)?)
         };
         #[cfg(not(feature = "xdp"))]
         if !config.xdp.rules.is_empty() {
@@ -124,6 +134,8 @@ impl<B: Backend> Daemon<B> {
             xdp,
             #[cfg(feature = "xdp")]
             xdp_started: false,
+            #[cfg(feature = "xdp")]
+            xdp_tracked,
             #[cfg(feature = "tc")]
             tc,
             #[cfg(feature = "tc")]
@@ -543,6 +555,11 @@ impl<B: Backend> Daemon<B> {
                         "table reconciliation failed; current generation retained: {error:#}"
                     );
                 }
+                #[cfg(feature = "xdp")]
+                if let Some(xdp) = &self.xdp {
+                    self.metrics
+                        .set_interfaces(Engine::Xdp, xdp.interfaces().clone());
+                }
                 #[cfg(feature = "tc")]
                 if let Some(tc) = &self.tc {
                     self.metrics
@@ -565,7 +582,9 @@ impl<B: Backend> Daemon<B> {
         }
         #[cfg(feature = "xdp")]
         if let Some(xdp) = &mut self.xdp
-            && let Err(error) = xdp.reconcile()
+            && let Err(error) =
+                check_tracked_flowtables(&self.config, &mut self.backend, &self.xdp_tracked)
+                    .and_then(|()| xdp.reconcile())
         {
             errors.push(error.context("XDP reconciliation failed"));
         }
@@ -727,6 +746,25 @@ fn check_flowtables<B: Backend>(
     Ok(())
 }
 
+/// Hardware-offloaded packets skip the egress hook, so their flows would never be recorded.
+#[cfg(feature = "xdp")]
+fn check_tracked_flowtables<B: Backend>(
+    config: &Config,
+    backend: &mut B,
+    tracked: &BTreeSet<String>,
+) -> Result<()> {
+    if tracked.is_empty() || config.xdp.allow_hardware_flowtable_bypass {
+        return Ok(());
+    }
+    let conflicts = backend.hardware_flowtable_conflicts(tracked).with_context(|| {
+        "XDP flow tracking's hardware-flowtable check requires native-netlink support; set xdp.allow_hardware_flowtable_bypass = true only when lost UDP replies are acceptable"
+    })?;
+    if !conflicts.is_empty() {
+        return Err(BackendError::TrackedHardwareFlowtable(conflicts).into());
+    }
+    Ok(())
+}
+
 #[cfg(feature = "tc")]
 fn check_tc_flowtables<B: Backend>(
     config: &Config,
@@ -803,12 +841,14 @@ mod tests {
                     blocklist: Direction::Inbound,
                     ingress_zones: vec!["WAN".into()],
                     egress_zones: vec![],
+                    connections: Default::default(),
                 }],
                 forward: vec![],
                 output: vec![RuleMapping {
                     blocklist: Direction::Outbound,
                     ingress_zones: vec![],
                     egress_zones: vec![],
+                    connections: Default::default(),
                 }],
             },
         }

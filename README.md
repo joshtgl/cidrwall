@@ -34,6 +34,93 @@ definitions are mutually exclusive; an explicit CLI/environment zones path selec
 Zone alternatives are expanded as separate nftables rules (OR); ingress and egress constraints in
 one forward mapping are paired as a cross product (AND).
 
+### New connections only
+
+By default a rule drops every packet from a listed address, including replies to connections your own
+network opened. For a list of addresses that *start* attacks, you usually want to stop only new
+incoming connections. Set `connections = "new"` on the inbound rule for that:
+
+```toml
+[[xdp.rules]]
+blocklist = "inbound"
+ingress_zones = ["WAN"]
+connections = "new"                    # "all" (default) or "new"
+udp = "track"                          # "track" or "nftables"; required with "new"
+```
+
+nftables works on its own as well. The kernel's connection tracking then decides every protocol, so
+there is no `udp` setting:
+
+```toml
+[[rules.input]]
+blocklist = "inbound"
+ingress_zones = ["WAN"]
+connections = "new"
+
+[[rules.forward]]
+blocklist = "inbound"
+ingress_zones = ["WAN"]
+egress_zones = ["LAN"]
+connections = "new"
+```
+
+XDP runs before connection tracking, so it judges packets from listed addresses itself:
+
+| Packet from a listed address | XDP with `connections = "new"` |
+| --- | --- |
+| TCP with SYN and without ACK | drop |
+| Other TCP | pass |
+| ICMP and ICMPv6 echo request | drop |
+| Other ICMP and ICMPv6 | pass |
+| Fragment after the first | pass; useless without the first, which is judged |
+| Truncated or unreadable transport header | drop |
+| UDP, and other protocols such as GRE and ESP | `track`: pass if it answers a recent outgoing flow, else drop. `nftables`: pass |
+
+**A stateful firewall must sit behind it.** "Pass" only means that XDP takes no action. The host's own
+firewall must drop unsolicited WAN traffic, on both `input` and `forward`. cidrwall's nftables rules
+cover listed addresses only and do not replace it. A minimal example:
+
+```text
+chain input {
+  type filter hook input priority filter; policy drop;
+  ct state established,related accept
+  iifname { "lo", "eth1" } accept
+  meta l4proto ipv6-icmp accept
+  udp dport 51820 accept               # a service you expose
+}
+chain forward {
+  type filter hook forward priority filter; policy drop;
+  ct state established,related accept
+  iifname "eth1" accept
+}
+```
+
+**`udp = "track"`** records outgoing flows to listed addresses with a small TCX program on the same
+interfaces, which never drops anything. It needs Linux 6.6 or newer. Its settings are in `[xdp]`:
+
+```toml
+flow_max_entries = 65536               # the least recently used flow is evicted when full
+flow_timeout_secs = 180                # idle time after which a flow is forgotten
+allow_hardware_flowtable_bypass = false
+```
+
+- If a flow's state is lost, its replies are dropped until our side sends another packet. This happens
+  after eviction, after the idle timeout, or when an address is listed in the middle of a flow.
+- Traffic must leave through an interface with a `track` rule. Replies may arrive on another one.
+- Hardware-offloaded flowtables hide outgoing packets from the tracker, so they are rejected unless
+  `allow_hardware_flowtable_bypass = true`.
+- Changing `flow_max_entries` or another map capacity requires `--cleanup xdp` first.
+
+**`udp = "nftables"`** leaves UDP to connection tracking. Each interface also needs an inbound nftables
+rule with `connections = "new"`, normally one for `input` and one for `forward`. That loads the
+list twice, but keeps no state of its own. TCP and ICMP are still decided in XDP.
+
+With nftables, software flowtables carry only established connections, so
+`allow_flowtable_bypass = true` is safe for inbound `"new"` rules. It is not safe for `"all"` or
+outbound rules.
+
+### XDP
+
 XDP mappings live in their own section and only accept the inbound blocklist:
 
 ```toml
@@ -60,8 +147,11 @@ million prefixes per map and can be reduced for smaller systems.
 
 An XDP ingress interface may not also appear in an nftables inbound input/forward rule by default,
 because that commonly indicates accidental duplicate policy. Set
-`xdp.allow_nftables_overlap = true` when the overlap is intentional. nftables outbound mappings and
+`xdp.allow_nftables_overlap = true` when the overlap is intentional. The overlap that
+`udp = "nftables"` requires is always allowed. nftables outbound mappings and
 inbound mappings on other interfaces remain available alongside XDP.
+
+### TCX
 
 TCX mappings accept only the outbound blocklist and apply equally to locally generated and forwarded
 IP traffic leaving the selected interfaces:
@@ -94,6 +184,8 @@ build with `native-netlink`; without it, the same override is required to start 
 
 An interface may not also appear in an nftables outbound output/forward rule by default. Set
 `tc.allow_nftables_overlap = true` when duplicate enforcement is intentional.
+
+### Validation, files and activation
 
 Unknown zones, interface-less non-local zones, local zones in forward rules, and chain-inappropriate
 fields are rejected before netlink is opened. Flowtables are queried directly over netlink. If one
@@ -177,6 +269,7 @@ Packet counters are read from the kernel when a scrape arrives.
 | Metric | Labels | Meaning |
 | --- | --- | --- |
 | `cidrwall_packets_total`, `cidrwall_bytes_total` | `backend`, `direction`, `interface`, `family`, `verdict` | Traffic evaluated against a blocklist |
+| `cidrwall_xdp_flow_events_total` | `event` | `udp = "track"` activity: `created`, `create_failed`, `matched` (replies passed) and `unmatched` (dropped) |
 | `cidrwall_loaded_entries` | `backend`, `direction`, `family` | nftables interval elements or eBPF LPM prefixes in the active generation |
 | `cidrwall_source_cidrs` | `backend`, `direction` | CIDRs read from the blocklist file for the active generation |
 | `cidrwall_active_slot` | `backend`, `direction` | Active A/B map slot (XDP and TC only) |
@@ -252,14 +345,33 @@ docker build -f Dockerfile.alpine -t cidrwall:alpine .
 cargo binstall bpf-linker@0.13.0
 rustup toolchain install "$(cat ebpf-toolchain)" --profile minimal --component rust-src
 cargo test
-cargo build
-sudo ./tests/netns.sh
 ```
 
-The Rust suite covers parsing, interval/CIDR encoding, configuration rendering, overlap rejection,
-atomic rename event classification, failed-stage retention, bounded population, and
-incompatible-layout rejection. The namespace test exercises nftables rules without touching the
-host ruleset and exercises XDP and TCX in isolated interfaces. Building the default feature set also
+Tests that need root are ignored by default. They create their own network namespaces and pin paths, so
+they do not touch the host's ruleset or interfaces, and they need Linux 6.6 or newer:
+
+```console
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo -E"
+cargo test --test ebpf --test netns -- --ignored
+```
+
+`tests/ebpf.rs` runs crafted packets through the compiled eBPF programs. `tests/netns` runs the daemon
+between WAN and LAN namespaces with real traffic. `tests/container.rs` checks a built image with only
+the privileges documented above, given `CIDRWALL_IMAGE`.
+
+The NixOS VM tests cover every option on a router with an attacker, an ordinary host and a LAN client.
+They need KVM but not root. Scenarios that depend on the kernel also exist as `-oldest` (6.6) and
+`-latest`:
+
+```console
+nix build -L .#checks.x86_64-linux.vm-xdp
+nix flake check                        # everything
+```
+
+A new option must be added to `nix/tests/coverage.toml`, which `cargo test` compares with the
+configuration, the command line and the NixOS module.
+
+Building the default feature set also
 compiles and embeds both Aya eBPF objects; `--no-default-features` remains available for a build with
 neither native netlink nor eBPF support. `xdp` and `tc` can be enabled independently.
 

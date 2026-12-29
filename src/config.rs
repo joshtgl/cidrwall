@@ -1,9 +1,9 @@
-use crate::zones::{ResolvedRule, Zones};
+use crate::zones::{Chain, ResolvedRule, Zones};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Deserializer};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -127,6 +127,10 @@ pub struct Xdp {
     pub ipv6_max_entries: u32,
     pub populate_batch_elements: u32,
     pub allow_nftables_overlap: bool,
+    /// Capacity of the flow table used by rules with `udp = "track"`.
+    pub flow_max_entries: u32,
+    pub flow_timeout_secs: u64,
+    pub allow_hardware_flowtable_bypass: bool,
     pub cleanup_on_exit: bool,
     pub rules: Vec<XdpRule>,
 }
@@ -140,6 +144,9 @@ impl Default for Xdp {
             ipv6_max_entries: 5_000_000,
             populate_batch_elements: 2_000,
             allow_nftables_overlap: false,
+            flow_max_entries: 65_536,
+            flow_timeout_secs: 180,
+            allow_hardware_flowtable_bypass: false,
             cleanup_on_exit: false,
             rules: Vec::new(),
         }
@@ -160,6 +167,66 @@ pub enum XdpMode {
 pub struct XdpRule {
     pub blocklist: Direction,
     pub ingress_zones: Vec<String>,
+    #[serde(default)]
+    pub connections: Connections,
+    #[serde(default)]
+    pub udp: Option<UdpFilter>,
+}
+
+impl XdpRule {
+    fn filter(&self) -> Result<XdpFilter> {
+        Ok(match (self.connections, self.udp) {
+            (Connections::All, None) => XdpFilter::All,
+            (Connections::New, Some(UdpFilter::Track)) => XdpFilter::NewTracked,
+            (Connections::New, Some(UdpFilter::Nftables)) => XdpFilter::NewWithNftables,
+            (Connections::New, None) => bail!(
+                "XDP rules with connections = \"new\" must set udp = \"track\" or udp = \"nftables\""
+            ),
+            (Connections::All, Some(_)) => {
+                bail!("udp is only valid on XDP rules with connections = \"new\"")
+            }
+        })
+    }
+}
+
+/// Which packets from a listed address a rule drops.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Connections {
+    /// Every packet, including replies to connections opened from our side.
+    #[default]
+    All,
+    /// Only packets that start a connection.
+    New,
+}
+
+/// How an XDP rule recognizes replies in UDP and other protocols that do not mark them.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum UdpFilter {
+    /// Record outgoing flows in eBPF and accept only their replies.
+    Track,
+    /// Pass the packet to a cidrwall nftables rule, which uses the kernel's conntrack.
+    Nftables,
+}
+
+/// The filter an XDP rule applies to an interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XdpFilter {
+    All,
+    NewTracked,
+    NewWithNftables,
+}
+
+impl XdpFilter {
+    /// Suffix for the `--check` listing; empty for the default filter.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::NewTracked => " connections=new udp=track",
+            Self::NewWithNftables => " connections=new udp=nftables",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -276,6 +343,8 @@ pub struct RuleMapping {
     pub ingress_zones: Vec<String>,
     #[serde(default)]
     pub egress_zones: Vec<String>,
+    #[serde(default)]
+    pub connections: Connections,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -284,6 +353,8 @@ pub enum Direction {
     Inbound,
     Outbound,
 }
+
+const MAX_FLOW_TIMEOUT_SECS: u64 = 86_400;
 
 impl Config {
     pub fn load(cli: &Cli) -> Result<Self> {
@@ -374,6 +445,13 @@ impl Config {
         {
             bail!("XDP map capacities and population size must be non-zero")
         }
+        if self.xdp.flow_max_entries == 0 {
+            bail!("xdp.flow_max_entries must be non-zero")
+        }
+        // The upper bound keeps the timeout representable in nanoseconds.
+        if !(1..=MAX_FLOW_TIMEOUT_SECS).contains(&self.xdp.flow_timeout_secs) {
+            bail!("xdp.flow_timeout_secs must be between 1 and {MAX_FLOW_TIMEOUT_SECS}")
+        }
         if self.xdp.pin_path.as_os_str().is_empty() || !self.xdp.pin_path.is_absolute() {
             bail!("xdp.pin_path must be an absolute path")
         }
@@ -407,6 +485,19 @@ impl Config {
             if rule.ingress_zones.is_empty() {
                 bail!("XDP rules require at least one ingress zone")
             }
+            rule.filter()?;
+        }
+        if self
+            .rules
+            .input
+            .iter()
+            .chain(&self.rules.forward)
+            .chain(&self.rules.output)
+            .any(|rule| {
+                rule.connections == Connections::New && rule.blocklist != Direction::Inbound
+            })
+        {
+            bail!("connections = \"new\" is only valid with the inbound blocklist")
         }
         for rule in &self.tc.rules {
             if rule.blocklist != Direction::Outbound {
@@ -433,29 +524,7 @@ impl Config {
             _ => {}
         }
         let zones = self.load_zones()?;
-        let xdp_interfaces = self.resolve_xdp_interfaces(&zones)?;
-        if !self.xdp.allow_nftables_overlap && !xdp_interfaces.is_empty() {
-            for rule in self.resolve_rules(&zones)? {
-                if rule.blocklist != Direction::Inbound
-                    || !matches!(
-                        rule.chain,
-                        crate::zones::Chain::Input | crate::zones::Chain::Forward
-                    )
-                {
-                    continue;
-                }
-                if rule.ingress.is_empty()
-                    || rule
-                        .ingress
-                        .iter()
-                        .any(|name| xdp_interfaces.contains(name))
-                {
-                    bail!(
-                        "XDP and nftables inbound rules overlap on a resolved ingress interface; set xdp.allow_nftables_overlap = true to allow this"
-                    )
-                }
-            }
-        }
+        self.validate_xdp_overlap(&zones)?;
         let tc_interfaces = self.resolve_tc_interfaces(&zones)?;
         if !self.tc.rules.is_empty() && tc_interfaces.is_empty() {
             bail!("TC rules must resolve to at least one egress interface")
@@ -476,6 +545,50 @@ impl Config {
                     bail!(
                         "TC and nftables outbound rules overlap on a resolved egress interface; set tc.allow_nftables_overlap = true to allow this"
                     )
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check every interface that both XDP and nftables filter with the inbound blocklist.
+    fn validate_xdp_overlap(&self, zones: &Zones) -> Result<()> {
+        let rules = self.resolve_rules(zones)?;
+        for (interface, filter) in self.resolve_xdp_filters(zones)? {
+            let mut covered = BTreeSet::new();
+            for rule in &rules {
+                if rule.blocklist != Direction::Inbound
+                    || !matches!(rule.chain, Chain::Input | Chain::Forward)
+                    || !(rule.ingress.is_empty() || rule.ingress.contains(&interface))
+                {
+                    continue;
+                }
+                if filter != XdpFilter::All && rule.connections == Connections::All {
+                    bail!(
+                        "an nftables inbound rule on {interface} drops every packet, including the replies its XDP rule lets through; set connections = \"new\" on both"
+                    )
+                }
+                if filter == XdpFilter::NewWithNftables {
+                    covered.insert(rule.chain);
+                } else if !self.xdp.allow_nftables_overlap {
+                    bail!(
+                        "XDP and nftables inbound rules overlap on a resolved ingress interface; set xdp.allow_nftables_overlap = true to allow this"
+                    )
+                }
+            }
+            if filter != XdpFilter::NewWithNftables {
+                continue;
+            }
+            if covered.is_empty() {
+                bail!(
+                    "the XDP rule on {interface} leaves UDP to nftables, but no nftables inbound input or forward rule covers that interface"
+                )
+            }
+            for (chain, name) in [(Chain::Input, "input"), (Chain::Forward, "forward")] {
+                if !covered.contains(&chain) {
+                    log::warn!(
+                        "the XDP rule on {interface} leaves UDP to nftables, but no inbound {name} rule covers that interface; cidrwall will not filter that UDP traffic"
+                    );
                 }
             }
         }
@@ -508,6 +621,14 @@ impl Config {
             || self.tc.rules.iter().any(|rule| rule.blocklist == direction)
     }
 
+    /// Whether any XDP rule records outgoing flows.
+    pub fn tracks_flows(&self) -> bool {
+        self.xdp
+            .rules
+            .iter()
+            .any(|rule| rule.udp == Some(UdpFilter::Track))
+    }
+
     pub fn uses_nftables(&self, direction: Direction) -> bool {
         self.rules
             .input
@@ -517,15 +638,18 @@ impl Config {
             .any(|rule| rule.blocklist == direction)
     }
 
-    pub fn resolve_xdp_interfaces(
-        &self,
-        zones: &Zones,
-    ) -> Result<std::collections::BTreeSet<String>> {
-        let mut interfaces = std::collections::BTreeSet::new();
+    /// The filter for every interface an XDP rule covers.
+    pub fn resolve_xdp_filters(&self, zones: &Zones) -> Result<BTreeMap<String, XdpFilter>> {
+        let mut filters = BTreeMap::new();
         for rule in &self.xdp.rules {
-            interfaces.extend(zones.interfaces(&rule.ingress_zones)?);
+            let filter = rule.filter()?;
+            for interface in zones.interfaces(&rule.ingress_zones)? {
+                if *filters.entry(interface.clone()).or_insert(filter) != filter {
+                    bail!("XDP rules give {interface} different connections or udp settings")
+                }
+            }
         }
-        Ok(interfaces)
+        Ok(filters)
     }
 
     pub fn resolve_tc_interfaces(
@@ -722,9 +846,9 @@ egress_zones = ["WAN"]
         config.validate(false).unwrap();
         assert_eq!(
             config
-                .resolve_xdp_interfaces(&config.load_zones().unwrap())
+                .resolve_xdp_filters(&config.load_zones().unwrap())
                 .unwrap(),
-            ["eth0".to_owned()].into_iter().collect()
+            [("eth0".to_owned(), XdpFilter::All)].into_iter().collect()
         );
     }
 
@@ -865,5 +989,123 @@ egress_zones = ["WAN"]
                 .to_string()
                 .contains("must be different")
         );
+    }
+
+    const NEW_BASE: &str = r#"
+[files]
+inbound = "/data/inbound.txt"
+outbound = "/data/outbound.txt"
+[zones]
+WAN = ["eth0"]
+WAN2 = ["eth2"]
+BOTH = ["eth0", "eth2"]
+LAN = ["eth1"]
+"#;
+
+    fn check(rules: &str) -> Result<Config> {
+        let config: Config = toml::from_str(&format!("{NEW_BASE}{rules}"))?;
+        config.validate(false)?;
+        Ok(config)
+    }
+
+    #[track_caller]
+    fn rejects(rules: &str, reason: &str) {
+        let error = check(rules).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+
+    fn xdp_rule(zone: &str, extra: &str) -> String {
+        format!("[[xdp.rules]]\nblocklist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{extra}\n")
+    }
+
+    fn nft_rule(chain: &str, zone: &str, extra: &str) -> String {
+        let egress = if chain == "forward" {
+            "egress_zones = [\"LAN\"]"
+        } else {
+            ""
+        };
+        format!(
+            "[[rules.{chain}]]\nblocklist = \"inbound\"\ningress_zones = [\"{zone}\"]\n{egress}\n{extra}\n"
+        )
+    }
+
+    const NEW: &str = "connections = \"new\"";
+    const TRACK: &str = "connections = \"new\"\nudp = \"track\"";
+    const NFTABLES: &str = "connections = \"new\"\nudp = \"nftables\"";
+
+    #[test]
+    fn rules_filter_all_connections_by_default() {
+        let config = check(&xdp_rule("WAN", "")).unwrap();
+        let filters = config.resolve_xdp_filters(&config.load_zones().unwrap());
+        assert_eq!(filters.unwrap()["eth0"], XdpFilter::All);
+        assert!(!config.tracks_flows());
+        let config = check(&nft_rule("input", "WAN", "")).unwrap();
+        let rules = config.resolve_rules(&config.load_zones().unwrap()).unwrap();
+        assert_eq!(rules[0].connections, Connections::All);
+    }
+
+    #[test]
+    fn xdp_new_connections_need_an_explicit_udp_choice() {
+        rejects(&xdp_rule("WAN", NEW), "must set udp");
+        rejects(&xdp_rule("WAN", "udp = \"track\""), "udp is only valid");
+        let config = check(&xdp_rule("WAN", TRACK)).unwrap();
+        assert!(config.tracks_flows());
+        let filters = config.resolve_xdp_filters(&config.load_zones().unwrap());
+        assert_eq!(filters.unwrap()["eth0"], XdpFilter::NewTracked);
+    }
+
+    #[test]
+    fn one_interface_cannot_have_two_xdp_filters() {
+        let rules = xdp_rule("BOTH", TRACK) + &xdp_rule("WAN2", "");
+        rejects(&rules, "different connections or udp settings");
+        check(&(xdp_rule("WAN", TRACK) + &xdp_rule("WAN2", ""))).unwrap();
+        check(&(xdp_rule("BOTH", TRACK) + &xdp_rule("WAN", TRACK))).unwrap();
+    }
+
+    #[test]
+    fn udp_left_to_nftables_needs_a_matching_rule() {
+        let xdp = xdp_rule("BOTH", NFTABLES);
+        rejects(&xdp, "no nftables inbound input or forward rule covers");
+        rejects(
+            &(xdp.clone() + &nft_rule("input", "WAN", NEW)),
+            "on eth2 leaves UDP to nftables",
+        );
+        // The overlap is the point, so it needs no override, and either chain is enough.
+        check(&(xdp.clone() + &nft_rule("input", "BOTH", NEW))).unwrap();
+        check(&(xdp.clone() + &nft_rule("forward", "BOTH", NEW))).unwrap();
+        rejects(
+            &(xdp + &nft_rule("input", "BOTH", "")),
+            "set connections = \"new\" on both",
+        );
+    }
+
+    #[test]
+    fn nftables_must_not_drop_replies_that_xdp_passes() {
+        let rules = xdp_rule("WAN", TRACK) + &nft_rule("input", "WAN", "");
+        let allowed = format!("[xdp]\nallow_nftables_overlap = true\n{rules}");
+        rejects(&allowed, "set connections = \"new\" on both");
+        let rules = xdp_rule("WAN", TRACK) + &nft_rule("input", "WAN", NEW);
+        rejects(&rules, "xdp.allow_nftables_overlap = true");
+        check(&format!("[xdp]\nallow_nftables_overlap = true\n{rules}")).unwrap();
+    }
+
+    #[test]
+    fn new_connections_apply_to_the_inbound_list_only() {
+        rejects(
+            "[[rules.output]]\nblocklist = \"outbound\"\nconnections = \"new\"\n",
+            "only valid with the inbound blocklist",
+        );
+    }
+
+    #[test]
+    fn flow_limits_are_checked() {
+        let rule = xdp_rule("WAN", TRACK);
+        for (setting, reason) in [
+            ("flow_max_entries = 0", "flow_max_entries must be non-zero"),
+            ("flow_timeout_secs = 0", "between 1 and 86400"),
+            ("flow_timeout_secs = 86401", "between 1 and 86400"),
+        ] {
+            rejects(&format!("[xdp]\n{setting}\n{rule}"), reason);
+        }
     }
 }

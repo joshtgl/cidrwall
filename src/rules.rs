@@ -1,5 +1,5 @@
 use crate::{
-    config::Direction,
+    config::{Connections, Direction},
     zones::{Chain, ResolvedRule},
 };
 
@@ -16,6 +16,7 @@ pub struct RenderedRule {
     pub ingress: Option<String>,
     pub egress: Option<String>,
     pub address: AddressField,
+    pub connections: Connections,
 }
 
 /// Expand zone alternatives to concrete rules. nftables expressions inside one rule are ANDed,
@@ -44,6 +45,7 @@ pub fn render(rules: &[ResolvedRule]) -> Vec<RenderedRule> {
                         Direction::Inbound => AddressField::Source,
                         Direction::Outbound => AddressField::Destination,
                     },
+                    connections: rule.connections,
                 });
             }
         }
@@ -62,9 +64,11 @@ mod tests {
             blocklist: Direction::Inbound,
             ingress: vec!["wan0".into(), "wan1".into()],
             egress: vec!["lan0".into(), "lan1".into()],
+            connections: Connections::New,
         }];
         let rendered = render(&mappings);
         assert_eq!(rendered.len(), 4);
         assert!(rendered.iter().all(|r| r.address == AddressField::Source));
+        assert!(rendered.iter().all(|r| r.connections == Connections::New));
     }
 }

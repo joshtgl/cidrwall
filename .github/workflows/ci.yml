@@ -66,11 +66,10 @@ jobs:
       - name: Run Rust tests
         run: cargo test --locked
 
-      - name: Build debug binary
-        run: cargo build --locked --bin cidrwall
-
-      - name: Run network namespace test
-        run: sudo env CIDRWALL_BIN="$PWD/target/debug/cidrwall" ./tests/netns.sh
+      - name: Run eBPF program and network namespace tests
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test --locked --test ebpf --test netns -- --ignored
 
       - name: Build release binary
         run: cargo build --release --locked --bins

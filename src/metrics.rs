@@ -139,6 +139,8 @@ pub(crate) struct PacketSample {
 pub(crate) struct Sample {
     pub(crate) state: State,
     pub(crate) packets: Vec<PacketSample>,
+    /// XDP flow-tracking events by name; empty unless a rule tracks flows.
+    pub(crate) flow_events: Vec<(&'static str, u64)>,
     /// Engines whose counters could not be read this time.
     pub(crate) failed: Vec<Engine>,
 }
@@ -311,7 +313,7 @@ fn serve(stream: TcpStream, config: &Config, metrics: &Metrics) -> io::Result<()
 /// Read kernel counters, then render them with the daemon's recorded state.
 fn collect(config: &Config, metrics: &Metrics) -> String {
     let sample = sample(config, metrics);
-    render(&sample.state, &sample.packets)
+    render(&sample.state, &sample.packets, &sample.flow_events)
 }
 
 /// Read kernel counters and take a copy of the daemon's recorded state.
@@ -320,6 +322,8 @@ pub(crate) fn sample(config: &Config, metrics: &Metrics) -> Sample {
     let interfaces = metrics.lock().interfaces.clone();
     let mut samples = Vec::new();
     let mut failed = Vec::new();
+    #[cfg_attr(not(feature = "xdp"), expect(unused_mut))]
+    let mut flow_events = Vec::new();
     #[cfg(feature = "xdp")]
     if !config.xdp.rules.is_empty() {
         match ebpf_samples(
@@ -332,6 +336,19 @@ pub(crate) fn sample(config: &Config, metrics: &Metrics) -> Sample {
             Err(error) => {
                 log::debug!("XDP counters unavailable: {error:#}");
                 failed.push(Engine::Xdp);
+            }
+        }
+        if config.tracks_flows() {
+            match crate::xdp::read_flow_events(&config.xdp.pin_path) {
+                Ok(events) => {
+                    flow_events.extend(events.iter().map(|(event, total)| (event.name(), *total)));
+                }
+                Err(error) => {
+                    log::debug!("XDP flow events unavailable: {error:#}");
+                    if !failed.contains(&Engine::Xdp) {
+                        failed.push(Engine::Xdp);
+                    }
+                }
             }
         }
     }
@@ -380,6 +397,7 @@ pub(crate) fn sample(config: &Config, metrics: &Metrics) -> Sample {
     Sample {
         state,
         packets: samples,
+        flow_events,
         failed,
     }
 }
@@ -422,7 +440,7 @@ fn ebpf_samples(
     Ok(samples)
 }
 
-fn render(state: &State, samples: &[PacketSample]) -> String {
+fn render(state: &State, samples: &[PacketSample], flow_events: &[(&'static str, u64)]) -> String {
     let mut out = String::new();
     let packet_labels = |sample: &PacketSample| {
         format!(
@@ -461,6 +479,23 @@ fn render(state: &State, samples: &[PacketSample]) -> String {
             &packet_labels(sample),
             sample.bytes,
         );
+    }
+
+    if !flow_events.is_empty() {
+        header(
+            &mut out,
+            "cidrwall_xdp_flow_events_total",
+            "counter",
+            "Flow tracking for XDP rules with udp = \"track\"; unmatched packets were dropped.",
+        );
+        for (event, total) in flow_events {
+            sample_line(
+                &mut out,
+                "cidrwall_xdp_flow_events_total",
+                &format!("event=\"{event}\""),
+                *total,
+            );
+        }
     }
 
     let apply_labels = |engine: Engine, direction: Direction| {
@@ -744,13 +779,15 @@ ingress_zones = ["WAN"]
             packets: 5,
             bytes: 300,
         }];
-        let text = render(&state, &samples);
+        let text = render(&state, &samples, &[("created", 3), ("unmatched", 7)]);
         let lines: Vec<_> = text.lines().filter(|line| !line.starts_with('#')).collect();
         assert_eq!(
             lines,
             [
                 r#"cidrwall_packets_total{backend="xdp",direction="inbound",interface="eth0",family="ipv4",verdict="drop"} 5"#,
                 r#"cidrwall_bytes_total{backend="xdp",direction="inbound",interface="eth0",family="ipv4",verdict="drop"} 300"#,
+                r#"cidrwall_xdp_flow_events_total{event="created"} 3"#,
+                r#"cidrwall_xdp_flow_events_total{event="unmatched"} 7"#,
                 r#"cidrwall_loaded_entries{backend="nftables",direction="outbound",family="ipv4"} 0"#,
                 r#"cidrwall_loaded_entries{backend="nftables",direction="outbound",family="ipv6"} 0"#,
                 r#"cidrwall_loaded_entries{backend="xdp",direction="inbound",family="ipv4"} 10"#,

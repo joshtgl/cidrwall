@@ -1,4 +1,4 @@
-use crate::config::{Direction, RuleMapping, Rules};
+use crate::config::{Connections, Direction, RuleMapping, Rules};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Deserializer, de};
 use std::{
@@ -53,7 +53,7 @@ impl<'de> Deserialize<'de> for Zones {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Chain {
     Input,
     Forward,
@@ -66,6 +66,7 @@ pub struct ResolvedRule {
     pub blocklist: Direction,
     pub ingress: Vec<String>,
     pub egress: Vec<String>,
+    pub connections: Connections,
 }
 
 impl Zones {
@@ -166,6 +167,7 @@ impl Zones {
             blocklist: rule.blocklist,
             ingress,
             egress,
+            connections: rule.connections,
         })
     }
 
@@ -188,7 +190,6 @@ impl Zones {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Direction, RuleMapping};
     use std::io::Write;
 
     fn zones() -> Zones {
@@ -204,6 +205,7 @@ mod tests {
                 blocklist: Direction::Inbound,
                 ingress_zones: vec!["WAN".into()],
                 egress_zones: vec![],
+                connections: Connections::All,
             }],
             forward: vec![],
             output: vec![],
@@ -219,6 +221,7 @@ mod tests {
                 blocklist: Direction::Inbound,
                 ingress_zones: vec!["LOCAL".into()],
                 egress_zones: vec!["WAN".into()],
+                connections: Connections::All,
             }],
             output: vec![],
         };

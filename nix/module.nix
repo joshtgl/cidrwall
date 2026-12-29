@@ -31,7 +31,7 @@ in
         {
           files = { inbound = "/var/lib/blockmerge/output/inbound.txt"; outbound = "/var/lib/blockmerge/output/outbound.txt"; };
           zones = { WAN = [ "wan0" ]; LOCAL = { interfaces = [ ]; local = true; }; };
-          xdp.rules = [ { blocklist = "inbound"; ingress_zones = [ "WAN" ]; } ];
+          xdp.rules = [ { blocklist = "inbound"; ingress_zones = [ "WAN" ]; connections = "new"; udp = "track"; } ];
           tc.rules = [ { blocklist = "outbound"; egress_zones = [ "WAN" ]; } ];
         }
       '';

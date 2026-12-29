@@ -78,6 +78,8 @@ pub enum BackendError {
     FlowtableBypass(BTreeSet<String>),
     #[error("hardware-offloaded flowtable uses TC-protected interface(s): {0:?}")]
     HardwareFlowtableBypass(BTreeSet<String>),
+    #[error("hardware-offloaded flowtable hides outgoing flows on tracked XDP interface(s): {0:?}")]
+    TrackedHardwareFlowtable(BTreeSet<String>),
     #[error("invalid kernel object name: {0}")]
     InvalidName(String),
     #[error("refusing to remove an incompatible cidrwall layout")]
@@ -256,6 +258,7 @@ mod native {
         TableInfo,
     };
     use super::*;
+    use crate::config::Connections;
     use crate::zones::Chain as RuleChain;
     use nftnl::{
         Batch, Chain, FinalizedBatch, Hook, MsgType, ProtoFamily, Rule, Table, nft_expr,
@@ -649,6 +652,9 @@ mod native {
         use nftnl::expr::{InterfaceName, Verdict};
         for spec in rules {
             let chain = base_chain(spec, input, forward, output);
+            if spec.connections == Connections::New && spec.chain == RuleChain::Input {
+                add_neighbour_discovery(batch, chain, spec.ingress.as_deref())?;
+            }
             let mut rule = Rule::new(chain);
             if let Some(name) = &spec.ingress {
                 rule.add_expr(&nft_expr!(meta iifname));
@@ -657,6 +663,9 @@ mod native {
             if let Some(name) = &spec.egress {
                 rule.add_expr(&nft_expr!(meta oifname));
                 rule.add_expr(&nft_expr!(cmp == InterfaceName::Exact(cstring(name)?)));
+            }
+            if spec.connections == Connections::New {
+                add_not_established(&mut rule);
             }
             let target = match spec.direction {
                 Direction::Inbound => IN_DISPATCH,
@@ -668,6 +677,45 @@ mod native {
             batch.add(&rule, MsgType::Add);
         }
         Ok(())
+    }
+
+    /// Accept IPv6 neighbour discovery (ICMPv6 types 133 to 137) ahead of a `new` rule.
+    /// Conntrack leaves it untracked, so the rule would drop a listed neighbour's answers and
+    /// with them every connection we open to it.
+    fn add_neighbour_discovery(
+        batch: &mut Batch,
+        input: &Chain<'_>,
+        ingress: Option<&str>,
+    ) -> Result<(), BackendError> {
+        use nftnl::expr::{
+            Icmpv6HeaderField, InterfaceName, Payload, TransportHeaderField, Verdict,
+        };
+        let kind = Payload::Transport(TransportHeaderField::Icmpv6(Icmpv6HeaderField::Type));
+        let mut rule = Rule::new(input);
+        if let Some(name) = ingress {
+            rule.add_expr(&nft_expr!(meta iifname));
+            rule.add_expr(&nft_expr!(cmp == InterfaceName::Exact(cstring(name)?)));
+        }
+        rule.add_expr(&nft_expr!(meta nfproto));
+        rule.add_expr(&nft_expr!(cmp == libc::NFPROTO_IPV6 as u8));
+        rule.add_expr(&nft_expr!(meta l4proto));
+        rule.add_expr(&nft_expr!(cmp == libc::IPPROTO_ICMPV6 as u8));
+        rule.add_expr(&kind);
+        rule.add_expr(&nft_expr!(cmp >= 133u8));
+        rule.add_expr(&nft_expr!(cmp <= 137u8));
+        rule.add_expr(&Verdict::Accept);
+        batch.add(&rule, MsgType::Add);
+        Ok(())
+    }
+
+    /// Match packets outside an established or related connection. New, invalid and untracked
+    /// packets all match, so anything conntrack cannot vouch for is still checked.
+    fn add_not_established(rule: &mut Rule<'_>) {
+        use nftnl::expr::ct::States;
+        let known = (States::ESTABLISHED | States::RELATED).bits();
+        rule.add_expr(&nft_expr!(ct state));
+        rule.add_expr(&nft_expr!(bitwise mask known, xor 0u32));
+        rule.add_expr(&nft_expr!(cmp == 0u32));
     }
 
     fn add_dispatch_rules(

@@ -9,6 +9,8 @@ pub mod rules;
 pub mod status;
 #[cfg(feature = "tc")]
 pub mod tc;
+#[cfg(any(feature = "xdp", feature = "tc"))]
+mod tcx;
 #[cfg(feature = "xdp")]
 pub mod xdp;
 pub mod zones;

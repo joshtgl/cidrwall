@@ -3,6 +3,7 @@ use crate::{
     config::{Config, Direction, Tc as TcConfig, TcAttachOrder, open_blocklist},
     counters::{COUNTERS, COUNTERS_UNKNOWN, CounterMaps},
     metrics::ApplyStats,
+    tcx::{self, TcxLinks},
 };
 use anyhow::{Context, Result, bail};
 use aya::{
@@ -11,10 +12,7 @@ use aya::{
         Array, MapData,
         lpm_trie::{Key, LpmTrie},
     },
-    programs::{
-        LinkOrder, SchedClassifier, TcAttach, TcAttachType,
-        links::{FdLink, PinnedLink},
-    },
+    programs::SchedClassifier,
 };
 use cidrwall_common::{Control, LAYOUT_VERSION, SLOT_COUNT};
 use std::{
@@ -55,7 +53,7 @@ pub struct TcManager {
     ipv6_a: V6Trie,
     ipv6_b: V6Trie,
     counters: CounterMaps,
-    links: BTreeMap<u32, PinnedLink>,
+    links: TcxLinks,
 }
 
 impl TcManager {
@@ -111,6 +109,11 @@ impl TcManager {
             .try_into()?;
         program.load().context("load cidrwall TCX program")?;
 
+        let links = TcxLinks::new(
+            PROGRAM,
+            link_dir(&tc),
+            tc.attach_order == TcAttachOrder::First,
+        );
         Ok(Self {
             config: tc,
             interface_names,
@@ -122,12 +125,14 @@ impl TcManager {
             ipv6_a,
             ipv6_b,
             counters,
-            links: BTreeMap::new(),
+            links,
         })
     }
 
     pub fn activate(&mut self) -> Result<()> {
-        self.replace_startup_links()
+        self.counters
+            .sync(&self.interfaces.keys().copied().collect());
+        self.links.replace(&mut self._ebpf, &self.interfaces)
     }
 
     pub fn reload(&mut self, config: &Config, reason: &str) -> Result<ApplyStats> {
@@ -231,146 +236,23 @@ impl TcManager {
             bail!("TC control map has an incompatible layout");
         }
         let current = resolve_interfaces(&self.interface_names)?;
-        let obsolete: Vec<_> = self
-            .links
-            .keys()
-            .filter(|ifindex| !current.contains_key(ifindex))
-            .copied()
-            .collect();
-        for ifindex in obsolete {
-            if let Some(link) = self.links.remove(&ifindex) {
-                drop(link.unpin().context("unpin obsolete TCX link")?);
-            }
-        }
         self.interfaces = current;
         self.counters
             .sync(&self.interfaces.keys().copied().collect());
-        self.attach_missing_links()
+        self.links.repair(&mut self._ebpf, &self.interfaces)
     }
 
     pub fn cleanup(mut self) -> Result<()> {
         let pin_path = self.config.pin_path.clone();
-        for (_, link) in std::mem::take(&mut self.links) {
-            drop(link.unpin().context("unpin TCX link")?);
-        }
+        self.links.detach()?;
         drop(self);
         remove_map_pins(&pin_path)
     }
 
     pub fn cleanup_pinned(config: &TcConfig) -> Result<()> {
         validate_pinned_layout(config)?;
-        if link_dir(config).exists() {
-            for entry in fs::read_dir(link_dir(config))? {
-                let path = entry?.path();
-                if path.is_file() {
-                    drop(PinnedLink::from_pin(&path)?.unpin()?);
-                }
-            }
-        }
+        tcx::unpin_all(&link_dir(config))?;
         remove_map_pins(&config.pin_path)
-    }
-
-    fn replace_startup_links(&mut self) -> Result<()> {
-        let desired: BTreeSet<_> = self.interfaces.keys().copied().collect();
-        self.counters.sync(&desired);
-        for entry in fs::read_dir(link_dir(&self.config))? {
-            let path = entry?.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            let Ok(ifindex) = name.parse::<u32>() else {
-                continue;
-            };
-            if !desired.contains(&ifindex) {
-                drop(PinnedLink::from_pin(&path)?.unpin()?);
-            }
-        }
-
-        for (ifindex, name) in self.interfaces.clone() {
-            let path = link_path(&self.config, ifindex);
-            let old = path
-                .exists()
-                .then(|| PinnedLink::from_pin(&path))
-                .transpose()?;
-            let new = self.attach_new(&name, ifindex)?;
-            if let Some(old) = old {
-                let old_fd = old.unpin().context("unpin replaced TCX link")?;
-                match new.pin(&path) {
-                    Ok(pinned) => {
-                        self.links.insert(ifindex, pinned);
-                        drop(old_fd);
-                    }
-                    Err(error) => {
-                        let _ = old_fd.pin(&path);
-                        return Err(error.into());
-                    }
-                }
-            } else {
-                self.links.insert(ifindex, new.pin(&path)?);
-            }
-            log::info!("attached TCX: interface={name} ifindex={ifindex}");
-        }
-        Ok(())
-    }
-
-    fn attach_missing_links(&mut self) -> Result<()> {
-        let missing: Vec<_> = self
-            .interfaces
-            .iter()
-            .filter(|(ifindex, _)| !self.links.contains_key(ifindex))
-            .map(|(ifindex, name)| (*ifindex, name.clone()))
-            .collect();
-        let mut attached = Vec::new();
-        for (ifindex, name) in missing {
-            match self.attach_new(&name, ifindex) {
-                Ok(link) => {
-                    let pinned = link.pin(link_path(&self.config, ifindex))?;
-                    self.links.insert(ifindex, pinned);
-                    attached.push(ifindex);
-                    log::info!("attached TCX: interface={name} ifindex={ifindex}");
-                }
-                Err(error) => {
-                    for ifindex in attached {
-                        if let Some(link) = self.links.remove(&ifindex)
-                            && let Err(cleanup) = link.unpin()
-                        {
-                            log::error!("failed to roll back TCX link {ifindex}: {cleanup}");
-                        }
-                    }
-                    return Err(error)
-                        .with_context(|| format!("attach TCX to {name} (ifindex {ifindex})"));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn attach_new(&mut self, name: &str, ifindex: u32) -> Result<FdLink> {
-        let order = match self.config.attach_order {
-            TcAttachOrder::First => LinkOrder::first(),
-            TcAttachOrder::Last => LinkOrder::last(),
-        };
-        let program: &mut SchedClassifier = self
-            ._ebpf
-            .program_mut(PROGRAM)
-            .context("TC object has no cidrwall_tc program")?
-            .try_into()?;
-        let id = program
-            .attach(
-                ifindex,
-                TcAttach::Tcx {
-                    attach_type: TcAttachType::Egress,
-                    order,
-                },
-            )
-            .with_context(|| {
-                format!(
-                    "attach TCX egress program to {name} (ifindex {ifindex}); TC requires Linux 6.6 or newer"
-                )
-            })?;
-        let link = program.take_link(id)?;
-        link.try_into()
-            .map_err(|_| anyhow::anyhow!("kernel did not create a pinnable TCX link"))
     }
 
     fn clear_slot(&mut self, slot: u32) -> Result<()> {
@@ -477,8 +359,4 @@ fn remove_map_pins(pin_path: &Path) -> Result<()> {
 
 fn link_dir(config: &TcConfig) -> PathBuf {
     config.pin_path.join("links")
-}
-
-fn link_path(config: &TcConfig, ifindex: u32) -> PathBuf {
-    link_dir(config).join(ifindex.to_string())
 }

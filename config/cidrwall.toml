@@ -25,6 +25,10 @@ ipv4_max_entries = 5000000
 ipv6_max_entries = 5000000
 populate_batch_elements = 2000
 allow_nftables_overlap = false
+# For rules with udp = "track".
+flow_max_entries = 65536
+flow_timeout_secs = 180
+allow_hardware_flowtable_bypass = false
 cleanup_on_exit = false
 
 [tc]
@@ -51,9 +55,13 @@ reconcile_secs = 60
 # file = "/run/cidrwall/status.json"
 # interval_secs = 5
 
+# Drop only connections that listed addresses start, so replies to our own still arrive. This needs a
+# stateful firewall that drops unsolicited WAN traffic, and Linux 6.6+; see the README.
 [[xdp.rules]]
 blocklist = "inbound"
 ingress_zones = ["WAN"]
+connections = "new"
+udp = "track"
 
 [[tc.rules]]
 blocklist = "outbound"
