@@ -106,6 +106,21 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build container for testing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.${{ matrix.variant }}
+          platforms: linux/amd64
+          load: true
+          tags: cidrwall:test
+          cache-from: type=gha,scope=${{ matrix.variant }}
+
+      - name: Test container with its documented privileges
+        env:
+          CIDRWALL_IMAGE: cidrwall:test
+        run: cargo test --locked --no-default-features --test container -- --ignored
+
       - name: Build and optionally publish container
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -119,9 +134,11 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=${{ matrix.variant }}
 
-  nix:
-    name: Nix flake checks
+  nix-checks:
+    name: List Nix checks
     runs-on: ubuntu-latest
+    outputs:
+      names: ${{ steps.list.outputs.names }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,8 +151,43 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Run flake checks
-        run: nix flake check
+      - name: Evaluate the flake
+        run: nix flake check --no-build
+
+      - name: List checks
+        id: list
+        run: echo "names=$(nix eval --json .#checks.x86_64-linux --apply builtins.attrNames)" >> "$GITHUB_OUTPUT"
+
+  nix:
+    name: Nix (${{ matrix.check }})
+    needs: nix-checks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJson(needs.nix-checks.outputs.names) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # The VM tests need KVM, which hosted runners have but reserve for root.
+      - name: Allow KVM
+        run: |
+          test -e /dev/kvm
+          sudo chmod 0666 /dev/kvm
+
+      - name: Run check
+        env:
+          CHECK: ${{ matrix.check }}
+        run: nix build -L --no-link ".#checks.x86_64-linux.$CHECK"
 
   deny:
     # Advisories are checked by advisories.yml, so this job only depends on the repository.

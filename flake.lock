@@ -31,10 +31,28 @@
         "type": "github"
       }
     },
+    "released": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798462347,
+        "narHash": "sha256-bc+P5arMzoJqb2rxKzsjruMFnDFlYJsDJ2DKt5P3gGc=",
+        "owner": "joshtgl",
+        "repo": "cidrwall",
+        "rev": "31b9b78b2457324d1c9d9d2f0c11a9ced6607f52",
+        "type": "github"
+      },
+      "original": {
+        "owner": "joshtgl",
+        "repo": "cidrwall",
+        "rev": "31b9b78b2457324d1c9d9d2f0c11a9ced6607f52",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "crane": "crane",
         "nixpkgs": "nixpkgs",
+        "released": "released",
         "rust-overlay": "rust-overlay"
       }
     },

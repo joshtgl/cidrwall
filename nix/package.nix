@@ -8,6 +8,7 @@
   pkg-config,
   libmnl,
   libnftnl,
+  jq,
 }:
 
 let
@@ -16,9 +17,11 @@ let
   # Aya builds the eBPF objects with `-Z build-std=core`, which needs a nightly
   # toolchain with rust-src. Pinned by ../ebpf-toolchain, shared with build.rs; bump
   # together with bpf-linker when the LLVM major version changes.
-  toolchain = rust-bin.nightly.${lib.removePrefix "nightly-" (lib.trim (builtins.readFile ../ebpf-toolchain))}.minimal.override {
-    extensions = [ "rust-src" ];
-  };
+  toolchain =
+    rust-bin.nightly.${lib.removePrefix "nightly-" (lib.trim (builtins.readFile ../ebpf-toolchain))}.minimal.override
+    {
+      extensions = [ "rust-src" ];
+    };
 
   bpf-linker = stdenv.mkDerivation rec {
     pname = "bpf-linker";
@@ -36,18 +39,19 @@ let
 
   craneLib' = craneLib.overrideToolchain toolchain;
 
+  sources = lib.fileset.unions [
+    ../Cargo.toml
+    ../Cargo.lock
+    ../build.rs
+    ../ebpf-toolchain
+    ../src
+    ../config
+    ../cidrwall-common
+    ../cidrwall-ebpf
+  ];
   src = lib.fileset.toSource {
     root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../build.rs
-      ../ebpf-toolchain
-      ../src
-      ../config
-      ../cidrwall-common
-      ../cidrwall-ebpf
-    ];
+    fileset = sources;
   };
 
   commonArgs = {
@@ -74,6 +78,32 @@ let
       libnftnl
     ];
   };
+
+  # The root-only test binaries, for ./tests to run inside a VM.
+  testBinaries = craneLib'.mkCargoDerivation (
+    commonArgs
+    // {
+      pname = "cidrwall-test-binaries";
+      src = lib.fileset.toSource {
+        root = ../.;
+        fileset = lib.fileset.union sources ../tests;
+      };
+      cargoArtifacts = null;
+      doInstallCargoArtifacts = false;
+      nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ jq ];
+      buildPhaseCargoCommand = ''
+        cargo test --locked --no-run --test ebpf --test netns \
+          --message-format json-render-diagnostics > tests.json
+      '';
+      installPhaseCommand = ''
+        jq -r 'select(.executable != null and .target.kind == ["test"]) | "\(.target.name) \(.executable)"' \
+          tests.json | while read -r name path; do
+          install -Dm755 "$path" "$out/bin/cidrwall-test-$name"
+        done
+        test -x $out/bin/cidrwall-test-ebpf -a -x $out/bin/cidrwall-test-netns
+      '';
+    }
+  );
 in
 craneLib'.buildPackage (
   commonArgs
@@ -82,7 +112,7 @@ craneLib'.buildPackage (
     cargoArtifacts = null;
     cargoExtraArgs = "--locked --package cidrwall";
 
-    passthru = { inherit toolchain bpf-linker; };
+    passthru = { inherit toolchain bpf-linker testBinaries; };
 
     postInstall = ''
       install -Dm644 config/cidrwall.toml $out/share/cidrwall/cidrwall.toml
