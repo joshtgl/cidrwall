@@ -136,7 +136,11 @@ impl<B: Backend> Daemon<B> {
     pub fn start(mut self) -> Result<()> {
         metrics::spawn(&self.config.metrics.listen, &self.config, &self.metrics)?;
         status::spawn(&self.config, &self.metrics)?;
-        let result = self.initial_load().and_then(|()| self.watch());
+        // Watch before loading: an update that lands during a long initial load must not be missed.
+        let result = self.watch_files().and_then(|(_watcher, events)| {
+            self.initial_load()?;
+            self.run(&events)
+        });
         let mut cleanup_errors = Vec::new();
         #[cfg(feature = "xdp")]
         if self.xdp_started
@@ -470,7 +474,7 @@ impl<B: Backend> Daemon<B> {
         Ok(())
     }
 
-    fn watch(&mut self) -> Result<()> {
+    fn watch_files(&self) -> Result<(RecommendedWatcher, mpsc::Receiver<notify::Result<Event>>)> {
         let (tx, rx) = mpsc::channel();
         let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |event| {
             let _ = tx.send(event);
@@ -489,7 +493,10 @@ impl<B: Backend> Daemon<B> {
         if watched.is_empty() {
             bail!("blocklist files must have parent directories")
         }
+        Ok((watcher, rx))
+    }
 
+    fn run(&mut self, events: &mpsc::Receiver<notify::Result<Event>>) -> Result<()> {
         let stopping = Arc::new(AtomicBool::new(false));
         for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
             signal_hook::flag::register(signal, Arc::clone(&stopping))?;
@@ -497,7 +504,7 @@ impl<B: Backend> Daemon<B> {
         let mut pending: HashMap<Direction, Instant> = HashMap::new();
         let mut next_reconcile = Instant::now() + self.config.reconcile();
         while !stopping.load(Ordering::Relaxed) {
-            match rx.recv_timeout(Duration::from_millis(100)) {
+            match events.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(event)) => {
                     for direction in classify_event(
                         &event,
