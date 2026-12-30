@@ -218,6 +218,7 @@ impl<B: Backend> Daemon<B> {
                 .reload(&self.config, "startup")
                 .context("startup could not activate the XDP lists")?;
             self.metrics.applied_ebpf(Engine::Xdp, stats);
+            self.count_flows();
         }
         #[cfg(feature = "tc")]
         if let Some(tc) = &mut self.tc {
@@ -499,6 +500,8 @@ impl<B: Backend> Daemon<B> {
         {
             errors.push(error.context("XDP reconciliation failed"));
         }
+        #[cfg(feature = "xdp")]
+        self.count_flows();
         #[cfg(feature = "tc")]
         if let Some(tc) = &mut self.tc
             && let Err(error) =
@@ -508,6 +511,20 @@ impl<B: Backend> Daemon<B> {
             errors.push(error.context("TC reconciliation failed"));
         }
         combine(errors)
+    }
+
+    /// Publish how full the flow table is. Only informative, so a failure is no more than logged.
+    #[cfg(feature = "xdp")]
+    fn count_flows(&self) {
+        if !self.config.tracks_flows() {
+            return;
+        }
+        let capacity = self.config.xdp.flow_max_entries.into();
+        match self.xdp.as_ref().map(XdpManager::live_flows) {
+            Some(Ok(live)) => self.metrics.set_flows(live, capacity),
+            Some(Err(error)) => log::warn!("could not count tracked flows: {error:#}"),
+            None => {}
+        }
     }
 
     fn reload_backends(&mut self, lists: &BTreeSet<ListName>, reason: &str) -> Result<()> {

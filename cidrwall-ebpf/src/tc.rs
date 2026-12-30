@@ -11,6 +11,7 @@ use aya_ebpf::{
 use cidrwall_common::{
     Control, Counters, Family, MAX_COUNTER_INTERFACES, MAX_LISTS, MAX_POLICIES, Policy, PolicyKey,
     counter_index, first_list,
+    packet::{MAX_VLAN_TAGS, is_vlan},
 };
 
 #[map]
@@ -39,12 +40,14 @@ static LIST_DROPS: PerCpuArray<Counters> = PerCpuArray::pinned(MAX_LISTS, 0);
 fn cidrwall_tc(ctx: TcContext) -> i32 {
     let ifindex = ifindex(&ctx);
     let bytes = u64::from(ctx.len());
-    let (family, blocking) = classify(&ctx, ifindex).unwrap_or((Family::Other, 0));
-    record(ifindex, family, blocking != 0, bytes);
-    if blocking == 0 {
+    let (family, dropped) = classify(&ctx, ifindex).unwrap_or((Family::Other, None));
+    record(ifindex, family, dropped.is_some(), bytes);
+    let Some(lists) = dropped else {
         return TC_ACT_UNSPEC;
+    };
+    if lists != 0 {
+        record_list(lists, family, bytes);
     }
-    record_list(blocking, family, bytes);
     TC_ACT_SHOT
 }
 
@@ -78,23 +81,27 @@ fn record_list(lists: u8, family: Family, bytes: u64) {
     }
 }
 
-/// The packet's family and the lists that drop it, or 0 to let it pass.
-fn classify(ctx: &TcContext, ifindex: u32) -> Result<(Family, u8), ()> {
+/// The packet's family, and the lists that drop it or `None` to let it pass. No list drops a frame
+/// with too many VLAN tags.
+fn classify(ctx: &TcContext, ifindex: u32) -> Result<(Family, Option<u8>), ()> {
     let mut offset = 14usize;
     let mut ether_type = read_be_u16(ctx, 12)?;
-    for _ in 0..2 {
-        if ether_type != 0x8100 && ether_type != 0x88a8 {
+    for _ in 0..MAX_VLAN_TAGS {
+        if !is_vlan(ether_type) {
             break;
         }
         ether_type = read_be_u16(ctx, offset + 2)?;
         offset += 4;
+    }
+    if is_vlan(ether_type) {
+        return Ok((Family::Other, Some(0)));
     }
     let slot = CONTROL.get(0).map_or(0, |value| value.active_slot);
     let (family, listed) = match ether_type {
         0x0800 => {
             let version_ihl = read_array::<1>(ctx, offset)?[0];
             if version_ihl >> 4 != 4 || version_ihl & 0x0f < 5 {
-                return Ok((Family::Other, 0));
+                return Ok((Family::Other, None));
             }
             let address = read_array::<4>(ctx, offset + 16)?;
             let key = Key::new(32, address);
@@ -107,7 +114,7 @@ fn classify(ctx: &TcContext, ifindex: u32) -> Result<(Family, u8), ()> {
         }
         0x86dd => {
             if read_array::<1>(ctx, offset)?[0] >> 4 != 6 {
-                return Ok((Family::Other, 0));
+                return Ok((Family::Other, None));
             }
             let address = read_array::<16>(ctx, offset + 24)?;
             let key = Key::new(128, address);
@@ -118,17 +125,18 @@ fn classify(ctx: &TcContext, ifindex: u32) -> Result<(Family, u8), ()> {
             };
             (Family::Ipv6, hit)
         }
-        _ => return Ok((Family::Other, 0)),
+        _ => return Ok((Family::Other, None)),
     };
     let Some(listed) = listed else {
-        return Ok((family, 0));
+        return Ok((family, None));
     };
     // TC rules have no connection setting, so `all` is the only mask they use.
     // SAFETY: the daemon only writes policies of a slot no program reads yet, or replaces one
     // with an equal value.
     let policy = unsafe { POLICY.get(&PolicyKey { ifindex, slot }) }
         .map_or(Policy::STRICTEST, |policy| *policy);
-    Ok((family, policy.all & *listed))
+    let blocking = policy.all & *listed;
+    Ok((family, (blocking != 0).then_some(blocking)))
 }
 
 fn read_be_u16(ctx: &TcContext, offset: usize) -> Result<u16, ()> {

@@ -8,14 +8,15 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use aya::{
     Ebpf, EbpfLoader,
-    maps::{Map, MapData, PerCpuArray},
+    maps::{HashMap, Map, MapData, PerCpuArray},
     programs::{
         SchedClassifier, Xdp, XdpMode,
         links::{FdLink, PinnedLink},
         xdp::XdpLink,
     },
 };
-use cidrwall_common::{FlowEvent, Policy};
+use cidrwall_common::{FlowEvent, FlowState, FlowTimeouts, Policy, packet::FlowKey};
+use nix::time::{ClockId, clock_gettime};
 use std::{
     collections::{BTreeMap, BTreeSet},
     convert::TryInto,
@@ -29,6 +30,7 @@ const FLOW_EVENTS: &str = "FLOW_EVENTS";
 const PROGRAM: &str = "cidrwall";
 const TRACKER: &str = "cidrwall_track";
 const FLOW_TIMEOUT_NS: &str = "FLOW_TIMEOUT_NS";
+const FLOW_UNREPLIED_TIMEOUT_NS: &str = "FLOW_UNREPLIED_TIMEOUT_NS";
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cidrwall-xdp"));
 
 const LINKS: &str = "links";
@@ -62,12 +64,13 @@ impl XdpManager {
             ipv4: xdp.ipv4_max_entries,
             ipv6: xdp.ipv6_max_entries,
         };
-        let flow_timeout_ns = xdp.flow_timeout_secs.saturating_mul(1_000_000_000);
+        let timeouts = flow_timeouts(&xdp);
         let mut loader = EbpfLoader::new();
         loader
             .default_map_pin_directory(&xdp.pin_path)
             .map_max_entries(FLOWS, xdp.flow_max_entries)
-            .override_global(FLOW_TIMEOUT_NS, &flow_timeout_ns, true);
+            .override_global(FLOW_TIMEOUT_NS, &timeouts.replied, true)
+            .override_global(FLOW_UNREPLIED_TIMEOUT_NS, &timeouts.unreplied, true);
         ListMaps::configure(&mut loader, capacity);
         let mut ebpf = loader.load(OBJECT).context("load cidrwall XDP object")?;
 
@@ -145,6 +148,22 @@ impl XdpManager {
         self.policies = self.policies()?;
         self.lists.sync_policies(&self.policies)?;
         self.reconcile_links()
+    }
+
+    /// Tracked flows that have not expired. Walks the whole table, so it is not for every scrape.
+    pub fn live_flows(&self) -> Result<u64> {
+        let map = MapData::from_pin(self.config.pin_path.join(FLOWS))?;
+        let flows = HashMap::<_, FlowKey, u64>::try_from(Map::LruHashMap(map))?;
+        let timeouts = flow_timeouts(&self.config);
+        let now = clock_gettime(ClockId::CLOCK_MONOTONIC).context("read the monotonic clock")?;
+        let now = u64::try_from(std::time::Duration::from(now).as_nanos())?;
+        let mut live = 0;
+        // The walk starts over when the flow it stands on is evicted. The limit ends it.
+        for flow in flows.iter().take(self.config.flow_max_entries as usize) {
+            let (_, raw) = flow?;
+            live += u64::from(timeouts.is_live(FlowState::from_raw(raw), now));
+        }
+        Ok(live)
     }
 
     fn tracked_interfaces(&self) -> BTreeMap<u32, String> {
@@ -306,6 +325,16 @@ impl XdpManager {
             }
         }
         Err(last.context("no XDP attachment mode succeeded")?.into())
+    }
+}
+
+/// An unanswered flow never outlives an answered one.
+fn flow_timeouts(config: &XdpConfig) -> FlowTimeouts {
+    let nanoseconds = |seconds: u64| seconds.saturating_mul(1_000_000_000);
+    let replied = nanoseconds(config.flow_timeout_secs);
+    FlowTimeouts {
+        replied,
+        unreplied: nanoseconds(config.flow_unreplied_timeout_secs).min(replied),
     }
 }
 

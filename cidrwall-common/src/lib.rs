@@ -116,6 +116,55 @@ pub const fn first_list(lists: u8) -> u32 {
 
 pub const DEFAULT_FLOW_ENTRIES: u32 = 65_536;
 
+/// A tracked flow's value: when either side last used it, on the monotonic clock in nanoseconds,
+/// and whether the remote side has answered. The answer takes the top bit, which the clock cannot
+/// reach, so tables pinned by versions that stored only the time stay readable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowState {
+    pub seen: u64,
+    pub replied: bool,
+}
+
+impl FlowState {
+    const REPLIED: u64 = 1 << 63;
+
+    #[inline(always)]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self {
+            seen: raw & !Self::REPLIED,
+            replied: raw & Self::REPLIED != 0,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn to_raw(self) -> u64 {
+        self.seen | if self.replied { Self::REPLIED } else { 0 }
+    }
+}
+
+/// How long a flow may stay idle, in nanoseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowTimeouts {
+    pub replied: u64,
+    pub unreplied: u64,
+}
+
+impl FlowTimeouts {
+    #[inline(always)]
+    pub const fn of(self, flow: FlowState) -> u64 {
+        if flow.replied {
+            self.replied
+        } else {
+            self.unreplied
+        }
+    }
+
+    #[inline(always)]
+    pub const fn is_live(self, flow: FlowState, now: u64) -> bool {
+        now.saturating_sub(flow.seen) < self.of(flow)
+    }
+}
+
 /// Flow-tracking events, counted so lost state is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FlowEvent {
@@ -186,6 +235,35 @@ mod tests {
             }
         }
         assert!(seen.iter().all(|value| *value));
+    }
+
+    #[test]
+    fn flow_states_survive_the_map() {
+        for seen in [0, 1, u64::MAX >> 1] {
+            for replied in [false, true] {
+                let state = FlowState { seen, replied };
+                assert_eq!(FlowState::from_raw(state.to_raw()), state);
+            }
+            assert!(!FlowState::from_raw(seen).replied, "written by 0.1.3");
+        }
+    }
+
+    #[test]
+    fn answered_flows_live_longer() {
+        let timeouts = FlowTimeouts {
+            replied: 180,
+            unreplied: 30,
+        };
+        let live = |replied, now: u64| {
+            let seen = 1000;
+            timeouts.is_live(FlowState { seen, replied }, now)
+        };
+        assert!(live(false, 1029) && !live(false, 1030));
+        assert!(live(true, 1179) && !live(true, 1180));
+        assert!(
+            live(false, 999),
+            "another CPU can store a slightly later time"
+        );
     }
 
     #[test]

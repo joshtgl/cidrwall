@@ -19,5 +19,6 @@ mod connections;
 mod harness;
 mod lists;
 mod nftables;
+mod parity;
 mod tc;
 mod xdp;

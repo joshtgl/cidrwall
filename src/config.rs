@@ -190,7 +190,10 @@ pub struct Xdp {
     pub allow_nftables_overlap: bool,
     /// Capacity of the flow table used by rules with `udp = "track"`.
     pub flow_max_entries: u32,
+    /// Idle time after which a flow that was answered is forgotten.
     pub flow_timeout_secs: u64,
+    /// The same for a flow that was never answered, if shorter.
+    pub flow_unreplied_timeout_secs: u64,
     pub allow_hardware_flowtable_bypass: bool,
     pub cleanup_on_exit: bool,
     pub rules: Vec<XdpRule>,
@@ -206,6 +209,7 @@ impl Default for Xdp {
             allow_nftables_overlap: false,
             flow_max_entries: 65_536,
             flow_timeout_secs: 180,
+            flow_unreplied_timeout_secs: 30,
             allow_hardware_flowtable_bypass: false,
             cleanup_on_exit: false,
             rules: Vec::new(),
@@ -513,8 +517,16 @@ impl Config {
             bail!("xdp.flow_max_entries must be non-zero")
         }
         // The upper bound keeps the timeout representable in nanoseconds.
-        if !(1..=MAX_FLOW_TIMEOUT_SECS).contains(&self.xdp.flow_timeout_secs) {
-            bail!("xdp.flow_timeout_secs must be between 1 and {MAX_FLOW_TIMEOUT_SECS}")
+        for (name, seconds) in [
+            ("flow_timeout_secs", self.xdp.flow_timeout_secs),
+            (
+                "flow_unreplied_timeout_secs",
+                self.xdp.flow_unreplied_timeout_secs,
+            ),
+        ] {
+            if !(1..=MAX_FLOW_TIMEOUT_SECS).contains(&seconds) {
+                bail!("xdp.{name} must be between 1 and {MAX_FLOW_TIMEOUT_SECS}")
+            }
         }
         if self.xdp.pin_path.as_os_str().is_empty() || !self.xdp.pin_path.is_absolute() {
             bail!("xdp.pin_path must be an absolute path")
@@ -1261,6 +1273,10 @@ LAN = ["eth1"]
             ("flow_max_entries = 0", "flow_max_entries must be non-zero"),
             ("flow_timeout_secs = 0", "between 1 and 86400"),
             ("flow_timeout_secs = 86401", "between 1 and 86400"),
+            (
+                "flow_unreplied_timeout_secs = 0",
+                "flow_unreplied_timeout_secs must be between 1 and 86400",
+            ),
         ] {
             rejects(&format!("[xdp]\n{setting}\n{rule}"), reason);
         }

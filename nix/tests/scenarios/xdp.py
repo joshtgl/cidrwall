@@ -78,10 +78,15 @@ with subtest("the flow table holds flow_max_entries and evicts the oldest"):
     assert status == 0, output
     router.fail("test -e /sys/fs/bpf/cidrwall")
 
-with subtest("flow_timeout_secs closes idle flows"):
-    start(xdp("flow_timeout_secs = 2", TRACK), XDP_READY)
-    # The attacker answers after the flow has been idle for a while.
-    for delay, answered in [(1, True), (4, False)]:
+with subtest("flow_timeout_secs and flow_unreplied_timeout_secs close idle flows"):
+    # The attacker answers for the first time after a while. The shorter setting applies.
+    for settings, delay, answered in [
+        ("flow_timeout_secs = 2", 1, True),
+        ("flow_timeout_secs = 2", 4, False),
+        ("flow_unreplied_timeout_secs = 2", 4, False),
+        ("flow_unreplied_timeout_secs = 60", 4, True),
+    ]:
+        start(xdp(settings, TRACK), XDP_READY)
         attacker.succeed(f"systemd-run --collect $(command -v probe) late 7100 {delay}")
         attacker.wait_until_succeeds("ss -lun | grep -q :7100", timeout=10)
         (router.succeed if answered else router.fail)(f"probe ask {ATTACKER} 7100 6")

@@ -71,6 +71,8 @@ pub(crate) struct State {
     /// Interfaces the nftables rules match, which have no per-interface counters.
     pub(crate) nft_interfaces: BTreeMap<ListName, BTreeSet<String>>,
     pub(crate) reconcile_failures: u64,
+    /// Live flows and the flow table's capacity; `None` unless a rule tracks flows.
+    pub(crate) flows: Option<(u64, u64)>,
     scrape_errors: BTreeMap<Engine, u64>,
 }
 
@@ -150,6 +152,10 @@ impl Metrics {
 
     pub fn reconcile_failed(&self) {
         self.lock().reconcile_failures += 1;
+    }
+
+    pub fn set_flows(&self, live: u64, capacity: u64) {
+        self.lock().flows = Some((live, capacity));
     }
 
     pub fn set_interfaces(&self, engine: Engine, interfaces: BTreeMap<u32, String>) {
@@ -548,6 +554,20 @@ fn render(sample: &Sample) -> String {
                 .collect(),
         );
     }
+    if let Some((live, capacity)) = state.flows {
+        family(
+            "cidrwall_xdp_flows",
+            "gauge",
+            "Tracked flows that had not expired at the last reconciliation.",
+            vec![(String::new(), live)],
+        );
+        family(
+            "cidrwall_xdp_flow_capacity",
+            "gauge",
+            "Flows the table holds before it evicts the least recently used.",
+            vec![(String::new(), capacity)],
+        );
+    }
 
     let applies = |value: &dyn Fn(&ApplyState) -> Option<u64>| -> Vec<_> {
         state
@@ -799,6 +819,7 @@ ingress_zones = ["WAN"]
             .unwrap()
             .last_success_unix = Some(1_700_000_000);
         state.scrape_errors.insert(Engine::Tc, 3);
+        state.flows = Some((12, 65_536));
         let text = render(&Sample {
             state,
             packets: vec![PacketSample {
@@ -829,6 +850,8 @@ ingress_zones = ["WAN"]
                 r#"cidrwall_list_dropped_bytes_total{backend="xdp",list="scanners",family="ipv4"} 240"#,
                 r#"cidrwall_xdp_flow_events_total{event="created"} 3"#,
                 r#"cidrwall_xdp_flow_events_total{event="unmatched"} 7"#,
+                "cidrwall_xdp_flows 12",
+                "cidrwall_xdp_flow_capacity 65536",
                 r#"cidrwall_loaded_entries{backend="nftables",list="blocked",family="ipv4"} 0"#,
                 r#"cidrwall_loaded_entries{backend="nftables",list="blocked",family="ipv6"} 0"#,
                 r#"cidrwall_loaded_entries{backend="xdp",family="ipv4"} 10"#,

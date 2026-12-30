@@ -10,9 +10,11 @@ use aya_ebpf::{
     programs::{TcContext, XdpContext},
 };
 use cidrwall_common::{
-    Control, Counters, DEFAULT_FLOW_ENTRIES, Family, Filter, FlowEvent, MAX_COUNTER_INTERFACES,
-    MAX_LISTS, MAX_POLICIES, Policy, PolicyKey, counter_index, first_list,
-    packet::{FlowKey, Network, Packet, Travel, Verdict, flow_key, judge, network, transport},
+    Control, Counters, DEFAULT_FLOW_ENTRIES, Family, Filter, FlowEvent, FlowState, FlowTimeouts,
+    MAX_COUNTER_INTERFACES, MAX_LISTS, MAX_POLICIES, Policy, PolicyKey, counter_index, first_list,
+    packet::{
+        FlowKey, Network, Packet, Travel, Unparsed, Verdict, flow_key, judge, network, transport,
+    },
 };
 
 #[map]
@@ -34,7 +36,7 @@ static POLICY: HashMap<PolicyKey, Policy> = HashMap::pinned(MAX_POLICIES, 0);
 /// Drops by list, in the order of the lists' bits.
 #[map]
 static LIST_DROPS: PerCpuArray<Counters> = PerCpuArray::pinned(MAX_LISTS, 0);
-/// Flows our side opened to listed addresses, with the time either side last used them.
+/// Flows our side opened to listed addresses, with a raw [`FlowState`].
 #[map]
 static FLOWS: LruHashMap<FlowKey, u64> = LruHashMap::pinned(DEFAULT_FLOW_ENTRIES, 0);
 #[map]
@@ -43,6 +45,8 @@ static FLOW_EVENTS: PerCpuArray<u64> = PerCpuArray::pinned(FlowEvent::ALL.len() 
 /// Set by the daemon when it loads the programs.
 #[unsafe(no_mangle)]
 static FLOW_TIMEOUT_NS: Global<u64> = Global::new(180_000_000_000);
+#[unsafe(no_mangle)]
+static FLOW_UNREPLIED_TIMEOUT_NS: Global<u64> = Global::new(30_000_000_000);
 
 /// Busy flows rewrite their timestamp at most this often.
 const REFRESH_NS: u64 = 1_000_000_000;
@@ -50,15 +54,16 @@ const REFRESH_NS: u64 = 1_000_000_000;
 #[xdp]
 pub fn cidrwall(ctx: XdpContext) -> u32 {
     let ifindex = ctx.ingress_ifindex() as u32;
-    let (family, blocking) = classify(&ctx, ifindex);
+    let (family, dropped) = classify(&ctx, ifindex);
     let bytes = (ctx.data_end() - ctx.data()) as u64;
-    record(ifindex, family, blocking != 0, bytes);
-    if blocking != 0 {
-        record_list(blocking, family, bytes);
-        xdp_action::XDP_DROP
-    } else {
-        xdp_action::XDP_PASS
+    record(ifindex, family, dropped.is_some(), bytes);
+    let Some(lists) = dropped else {
+        return xdp_action::XDP_PASS;
+    };
+    if lists != 0 {
+        record_list(lists, family, bytes);
     }
+    xdp_action::XDP_DROP
 }
 
 /// Entries are created by the daemon at attach time; this program only looks them up.
@@ -86,11 +91,14 @@ fn record_list(lists: u8, family: Family, bytes: u64) {
     }
 }
 
-/// The packet's family and the lists that drop it, or 0 to let it pass.
-fn classify(ctx: &XdpContext, ifindex: u32) -> (Family, u8) {
+/// The packet's family, and the lists that drop it or `None` to let it pass. No list drops a frame
+/// with too many VLAN tags.
+fn classify(ctx: &XdpContext, ifindex: u32) -> (Family, Option<u8>) {
     let frame = Frame(ctx);
-    let Some(network) = network(&frame) else {
-        return (Family::Other, 0);
+    let network = match network(&frame) {
+        Ok(network) => network,
+        Err(Unparsed::TooManyTags) => return (Family::Other, Some(0)),
+        Err(Unparsed::NotIp) => return (Family::Other, None),
     };
     let slot = slot();
     let (family, listed) = match network {
@@ -98,14 +106,14 @@ fn classify(ctx: &XdpContext, ifindex: u32) -> (Family, u8) {
         Network::Ipv6 { offset } => (Family::Ipv6, lists_v6(slot, frame.read(offset + 8))),
     };
     if listed == 0 {
-        return (family, 0);
+        return (family, None);
     }
     let blocking = match filter(ifindex, slot, listed) {
         Filter::None => 0,
         Filter::All { lists } => lists,
         Filter::New { lists, track } => starts_connection(&frame, network, lists, track),
     };
-    (family, blocking)
+    (family, (blocking != 0).then_some(blocking))
 }
 
 fn filter(ifindex: u32, slot: u32, listed: u8) -> Filter {
@@ -125,7 +133,7 @@ fn starts_connection(frame: &Frame, network: Network, lists: u8, track: u8) -> u
         Verdict::NeedsState if track == 0 => 0,
         Verdict::NeedsState => {
             let live = flow_key(frame, network, transport, Travel::In)
-                .is_some_and(|key| refresh(&key, now()));
+                .is_some_and(|key| refresh(&key, Travel::In));
             count(if live {
                 FlowEvent::Matched
             } else {
@@ -148,10 +156,9 @@ fn cidrwall_track(ctx: TcContext) -> i32 {
 }
 
 fn track(buffer: &Buffer, ifindex: u32) -> Option<()> {
-    let network = network(buffer)?;
+    let network = network(buffer).ok()?;
     let key = flow_key(buffer, network, transport(buffer, network), Travel::Out)?;
-    let now = now();
-    if refresh(&key, now) {
+    if refresh(&key, Travel::Out) {
         return Some(());
     }
     let slot = slot();
@@ -163,7 +170,11 @@ fn track(buffer: &Buffer, ifindex: u32) -> Option<()> {
         return None;
     }
     if let Filter::New { track: 1.., .. } = filter(ifindex, slot, listed) {
-        count(if FLOWS.insert(&key, &now, 0).is_ok() {
+        let flow = FlowState {
+            seen: now(),
+            replied: false,
+        };
+        count(if FLOWS.insert(&key, &flow.to_raw(), 0).is_ok() {
             FlowEvent::Created
         } else {
             FlowEvent::CreateFailed
@@ -173,19 +184,27 @@ fn track(buffer: &Buffer, ifindex: u32) -> Option<()> {
 }
 
 /// Extend a live flow; `false` if there is none or it has expired.
-fn refresh(key: &FlowKey, now: u64) -> bool {
+fn refresh(key: &FlowKey, travel: Travel) -> bool {
     let Some(seen) = FLOWS.get_ptr_mut(key) else {
         return false;
     };
-    let timeout = FLOW_TIMEOUT_NS.load();
+    // Only now, so packets without a flow do not pay for reading the clock.
+    let now = now();
+    let timeouts = FlowTimeouts {
+        replied: FLOW_TIMEOUT_NS.load(),
+        unreplied: FLOW_UNREPLIED_TIMEOUT_NS.load(),
+    };
     // SAFETY: the value is an aligned u64 in a live map entry. Racing writers store equally
-    // recent times, so either result is correct.
-    let age = now.saturating_sub(unsafe { seen.read_volatile() });
-    if age >= timeout {
+    // recent times. One can undo the first reply's mark; the next reply sets it again.
+    let flow = FlowState::from_raw(unsafe { seen.read_volatile() });
+    if !timeouts.is_live(flow, now) {
         return false;
     }
-    if age >= REFRESH_NS.min(timeout / 4) {
-        unsafe { seen.write_volatile(now) };
+    let replied = flow.replied || matches!(travel, Travel::In);
+    let age = now.saturating_sub(flow.seen);
+    if replied != flow.replied || age >= REFRESH_NS.min(timeouts.of(flow) / 4) {
+        let flow = FlowState { seen: now, replied };
+        unsafe { seen.write_volatile(flow.to_raw()) };
     }
     true
 }

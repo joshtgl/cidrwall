@@ -82,3 +82,20 @@ fn restart_swaps_the_program_and_keeps_counters() {
     net.cleanup(&config, "xdp");
     assert!(!net.pins("xdp").exists(), "cleanup left pins");
 }
+
+/// The outermost tag travels beside the frame, not in it, so the programs see one tag less here.
+#[test]
+#[ignore = "requires root"]
+fn stacked_vlan_tags_do_not_hide_an_address() {
+    let net = listed();
+    net.nest_vlans();
+    net.list("inbound", &["198.18.2.2/32", "198.18.3.2/32"]);
+    let _daemon = net.start(&net.config("xdp", &hybrid(false)), READY);
+    net.wan.assert_ping("198.18.1.1");
+    for depth in 2..=4 {
+        net.wan.assert_no_ping(&format!("198.18.{depth}.1"));
+    }
+    // The deepest address is not listed: its frames have too many tags.
+    assert!(net.packets("xdp", "wan0", "other", "drop") > 0);
+    assert!(net.list_drops("xdp", "inbound", "ipv4") > 0);
+}

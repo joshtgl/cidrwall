@@ -146,7 +146,10 @@ fn xdp_leaving_udp_to_nftables() {
 #[ignore = "requires root"]
 fn only_flows_to_listed_addresses_are_recorded() {
     let net = listed();
-    let _daemon = net.start(&net.config("track", &xdp("", "track")), XDP_READY);
+    let rules = xdp("", "track") + "[runtime]\nreconcile_secs = 1\n";
+    let _daemon = net.start(&net.config("track", &rules), XDP_READY);
+    assert_eq!(net.metric("cidrwall_xdp_flows"), Some(0));
+    assert_eq!(net.metric("cidrwall_xdp_flow_capacity"), Some(65_536));
     assert!(Echo::new(&net.wan, WAN_B, 7000).udp_from(&net.lan));
     assert_eq!(event(&net, "created"), 0);
     let theirs = Echo::new(&net.wan, WAN_A, 7000);
@@ -156,6 +159,9 @@ fn only_flows_to_listed_addresses_are_recorded() {
     }
     assert_eq!(event(&net, "created"), 1, "one flow is recorded once");
     assert_eq!(event(&net, "matched"), 5);
+    eventually("the flow to be counted", || {
+        net.metric("cidrwall_xdp_flows") == Some(1)
+    });
 }
 
 #[test]
@@ -281,4 +287,23 @@ fn a_recreated_interface_is_filtered_and_tracked_again() {
     for directory in [links, net.pins("xdp/track-links")] {
         assert!(!directory.join(before.to_string()).exists(), "stale link");
     }
+}
+
+/// Without an Ethernet header the programs would let everything pass.
+#[test]
+#[ignore = "requires root"]
+fn interfaces_without_ethernet_headers_are_refused() {
+    let net = listed();
+    net.list("outbound", &["192.0.2.2/32"]);
+    net.router.ip("link del wan0");
+    net.router
+        .ip("link add wan0 type ipip local 10.0.0.1 remote 10.0.0.2");
+    let tc = "[tc]\npin_path = \"$BPF/tc\"\nipv4_max_entries = 16\nipv6_max_entries = 16\n\
+              [[tc.rules]]\nlist = \"outbound\"\negress_zones = [\"WAN\"]\n";
+    for (name, rules) in [("xdp", xdp("", "track")), ("tc", tc.to_owned())] {
+        let (success, log) = net.cidrwall_once(&net.config(name, &rules), &[]);
+        assert!(!success, "{name} accepted the interface");
+        assert!(log.contains("no Ethernet header"), "{log}");
+    }
+    let _daemon = net.start(&net.config("nft", NFT_RULES), NFT_READY);
 }

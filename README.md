@@ -41,12 +41,38 @@ ingress_zones = ["WAN"]
 list = "hostile"
 egress_zones = ["WAN"]
 
-[[xdp.rules]]                          # may answer us, but not start anything
+[[rules.input]]                        # may answer us, but not start anything
 list = "scanners"
 ingress_zones = ["WAN"]
 connections = "new"
-udp = "track"
+
+[[rules.forward]]                      # the same for hosts behind this one
+list = "scanners"
+match = "source"
+ingress_zones = ["WAN"]
+egress_zones = ["LAN"]
+connections = "new"
 ```
+
+### Which backend should I use?
+
+Start with nftables. It works on every kind of interface and uses the kernel's own connection tracking. XDP
+drops packets earlier and for less CPU time, which matters under floods but is hard to notice with
+ordinary internet scanning.
+
+| You want to | Use |
+| --- | --- |
+| Stop listed addresses from starting connections | nftables with `connections = "new"` |
+| Cut listed addresses off completely | XDP for what they send, TC for what is sent to them |
+| Stop new connections under heavy scanning or floods | XDP with `connections = "new"` and `udp = "track"` |
+| The same, but on Linux before 6.6 or with real connection tracking for UDP | XDP with `udp = "nftables"` and matching nftables rules |
+| Filter WireGuard, PPP or TUN interfaces | nftables; XDP and TC refuse them |
+
+With `connections = "new"`, XDP only approximates connection tracking and needs a stateful firewall behind
+it; see [New connections only](#new-connections-only). Cutting addresses off completely has no such limits.
+
+After moving a list from XDP to nftables, run `--cleanup xdp` if no XDP rules are left. Otherwise the old
+rules stay in the kernel.
 
 ### Lists
 
@@ -126,7 +152,7 @@ XDP runs before connection tracking, so it judges packets from listed addresses 
 | --- | --- |
 | TCP with SYN and without ACK | drop |
 | Other TCP | pass |
-| ICMP and ICMPv6 echo request | drop |
+| ICMP echo, timestamp, information and address mask request; ICMPv6 echo request and node information query | drop |
 | Other ICMP and ICMPv6 | pass |
 | Fragment after the first | pass; useless without the first, which is judged |
 | Truncated or unreadable transport header | drop |
@@ -157,6 +183,7 @@ interfaces, which never drops anything. It needs Linux 6.6 or newer. Its setting
 ```toml
 flow_max_entries = 65536               # the least recently used flow is evicted when full
 flow_timeout_secs = 180                # idle time after which a flow is forgotten
+flow_unreplied_timeout_secs = 30       # the same while it has had no answer, if shorter
 allow_hardware_flowtable_bypass = false
 ```
 
@@ -167,9 +194,24 @@ allow_hardware_flowtable_bypass = false
   `allow_hardware_flowtable_bypass = true`.
 - Changing `flow_max_entries` or another map capacity requires `--cleanup xdp` first.
 
+- One table serves every interface. `cidrwall_xdp_flows` close to `cidrwall_xdp_flow_capacity` means that
+  flows still in use are being evicted; see [Metrics](#metrics).
+
 **`udp = "nftables"`** leaves UDP to connection tracking. Each interface also needs an nftables rule
 for the same list with `connections = "new"`, normally one for `input` and one for `forward`. That loads the
 list twice, but keeps no state of its own. TCP and ICMP are still decided in XDP.
+
+**Compared with conntrack**, which the nftables rules use, XDP lets more through:
+
+- TCP other than SYN, ICMP answers and ICMP errors pass even if they belong to no connection.
+- A TCP connection that both sides open at once (hole punching) fails, because a SYN is always dropped.
+- Conntrack helpers do not apply, so active FTP from a listed server fails.
+- When an address is listed in the middle of a UDP flow, XDP drops its packets until our side sends one.
+
+`tests/netns/parity.rs` sends the same packets through both and fails on any other difference.
+
+In both backends, `"new"` leaves connections alone that a listed address opened before it was listed. Use
+`"all"` to cut those off.
 
 With nftables, software flowtables carry only established connections, so
 `allow_flowtable_bypass = true` is safe for `"new"` rules. It is not safe for any other rule.
@@ -192,7 +234,16 @@ ingress_zones = ["WAN"]
 ```
 
 `auto` tries native/driver XDP first and falls back to generic/SKB XDP only when native mode is not
-supported. Missing interfaces fail startup. cidrwall will not replace a foreign XDP program, and
+supported. Missing interfaces fail startup, and so do interfaces whose packets have no Ethernet header,
+such as WireGuard, PPP and TUN: XDP and TC rules would let everything pass there. Use nftables rules for
+them. XDP on the Ethernet interface beneath a PPPoE connection does not see into it either.
+
+XDP and TC look behind up to two VLAN tags and drop frames with more, whoever sent them, because a listed
+address could hide there. Such frames are rare outside carrier networks, but a Linux bridge that carries them
+should not have XDP or TC rules on its ports. They count as `family="other"`, `verdict="drop"` in
+`cidrwall_packets_total`. A tag that the network card has already removed does not count.
+
+cidrwall will not replace a foreign XDP program, and
 requires a kernel with pinnable BPF links so attachments survive daemon restarts. On startup,
 cidrwall atomically swaps its current program onto existing links, so upgrades take effect without
 a gap in enforcement. A link keeps the mode it was created with; run `--cleanup xdp` after changing
@@ -318,6 +369,9 @@ need these changes, together with the upgrade:
 | Metric label `direction` | removed, or `list`; see [Metrics](#metrics) |
 | nftables drops in `cidrwall_packets_total` | `cidrwall_list_dropped_packets_total` |
 | Status file `version` 1 | `version` 2; see [Status file](#status-file) |
+| Container images with a configuration in `/etc/cidrwall` | mount your own; see [Container](#container) |
+| XDP or TC rules on WireGuard, PPP or TUN interfaces, where they had no effect | refused; use nftables rules |
+| Frames with more than two VLAN tags passed XDP and TC | dropped; see [XDP](#xdp) |
 
 Check the new configuration with `--check` first. While a configuration is refused, the rules already in
 the kernel stay in force, but lists no longer update and nothing is enforced after a reboot. The new
@@ -343,6 +397,8 @@ Packet counters are read from the kernel when a scrape arrives.
 | `cidrwall_packets_total`, `cidrwall_bytes_total` | `backend`, `interface`, `family`, `verdict` | Traffic evaluated by XDP or TC |
 | `cidrwall_list_dropped_packets_total`, `cidrwall_list_dropped_bytes_total` | `backend`, `list`, `family` | Traffic dropped because of a list |
 | `cidrwall_xdp_flow_events_total` | `event` | `udp = "track"` activity: `created`, `create_failed`, `matched` (replies passed) and `unmatched` (dropped) |
+| `cidrwall_xdp_flows` | | Tracked flows that had not expired at the last reconciliation |
+| `cidrwall_xdp_flow_capacity` | | `flow_max_entries`, the number of flows the table holds |
 | `cidrwall_loaded_entries` | `backend`, `family`, `list`\* | nftables interval elements or eBPF LPM prefixes in the active generation |
 | `cidrwall_source_cidrs` | `backend`, `list` | CIDRs read from the list's file for the active generation |
 | `cidrwall_active_slot` | `backend` | Active A/B map slot (XDP and TC only) |
@@ -356,7 +412,7 @@ Packet counters are read from the kernel when a scrape arrives.
 \* Only for nftables. XDP and TC load all their lists together.
 
 XDP and TC count `drop` and `pass` per attached interface; `family="other"` covers non-IP and
-truncated frames, and `interface=""` collects packets from an interface without its own counter
+truncated frames and those with too many VLAN tags, and `interface=""` collects packets from an interface without its own counter
 entry. Their counters live in pinned per-CPU maps, so they survive daemon restarts until
 `--cleanup` removes the pins. Only their counters per list start again from zero with the daemon. A
 packet from an address on several lists counts for one of them: the first, alphabetically, whose rule
@@ -410,6 +466,14 @@ the backends whose counters could not be read for this snapshot. `version` chang
 field changes meaning or goes away.
 
 ## Container
+
+The images contain no active configuration, because only you know which interface is which. Without one,
+cidrwall exits with an error. Mount yours at `/etc/cidrwall/cidrwall.toml` or name it with `--config`. To start from
+the sample:
+
+```console
+docker run --rm --entrypoint cat cidrwall:debian /usr/share/cidrwall/cidrwall.toml > cidrwall.toml
+```
 
 The container needs the host network namespace and `CAP_NET_ADMIN`. An nftables-only configuration
 needs nothing else. Mount the directory with the list files read-only so inotify can observe

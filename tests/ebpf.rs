@@ -64,7 +64,7 @@ struct Programs {
 }
 
 impl Programs {
-    fn load(policy: Policy, timeout: Duration) -> Self {
+    fn load(policy: Policy, timeout: Duration, unreplied: Duration) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let pins = PathBuf::from(format!(
             "/sys/fs/bpf/cidrwall-test-{}-{}",
@@ -79,6 +79,11 @@ impl Programs {
         let ebpf = loader
             .default_map_pin_directory(&pins)
             .override_global("FLOW_TIMEOUT_NS", &(timeout.as_nanos() as u64), true)
+            .override_global(
+                "FLOW_UNREPLIED_TIMEOUT_NS",
+                &(unreplied.as_nanos() as u64),
+                true,
+            )
             .load(OBJECT)
             .unwrap();
         let mut programs = Self { ebpf, pins };
@@ -126,7 +131,7 @@ impl Programs {
     }
 
     fn new(policy: Policy) -> Self {
-        Self::load(policy, Duration::from_secs(180))
+        Self::load(policy, Duration::from_secs(180), Duration::from_secs(30))
     }
 
     fn program<'a, T>(&'a mut self, name: &str) -> &'a mut T
@@ -335,6 +340,14 @@ fn packets() -> Vec<(String, Vec<u8>, Option<bool>)> {
             ip(icmp).frame(&[reply, 0, 0, 0, 0, 1, 0, 1]),
             Some(false),
         );
+        let requests: &[u8] = if icmp == ICMP { &[13, 15, 17] } else { &[139] };
+        for kind in requests {
+            add(
+                format!("{family} ICMP request type {kind}"),
+                ip(icmp).frame(&[*kind, 0, 0, 0, 0, 1, 0, 1]),
+                Some(true),
+            );
+        }
         add(format!("{family} UDP"), ip(UDP).frame(&udp(53, 4000)), None);
         add(format!("{family} GRE"), ip(GRE).frame(&[0; 8]), None);
         add(
@@ -679,7 +692,8 @@ fn only_stateful_flows_to_listed_addresses_are_recorded() {
 #[test]
 #[ignore = "requires root"]
 fn expired_flows_are_closed_until_our_side_sends_again() {
-    let mut programs = Programs::load(TRACK, Duration::from_millis(400));
+    let timeout = Duration::from_millis(400);
+    let mut programs = Programs::load(TRACK, timeout, timeout);
     let out = v4(OURS, LISTED, UDP).frame(&udp(4000, 53));
     let reply = v4(LISTED, OURS, UDP).frame(&udp(53, 4000));
     programs.send(&out);
@@ -694,4 +708,54 @@ fn expired_flows_are_closed_until_our_side_sends_again() {
     programs.send(&out);
     assert_eq!(programs.receive(&reply), XDP_PASS);
     assert_eq!(programs.events(FlowEvent::Created), 2);
+}
+
+#[test]
+#[ignore = "requires root"]
+fn unanswered_flows_expire_sooner() {
+    let unreplied = Duration::from_millis(400);
+    let mut programs = Programs::load(TRACK, Duration::from_secs(60), unreplied);
+    let out = |port| v4(OURS, LISTED, UDP).frame(&udp(port, 53));
+    let reply = |port| v4(LISTED, OURS, UDP).frame(&udp(53, port));
+    for port in [4000, 4001] {
+        programs.send(&out(port));
+    }
+    assert_eq!(programs.receive(&reply(4000)), XDP_PASS);
+    // Sending again must not forget that the flow was answered.
+    programs.send(&out(4000));
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(programs.receive(&reply(4000)), XDP_PASS);
+    assert_eq!(programs.receive(&reply(4001)), XDP_DROP);
+    // Our side keeps an unanswered flow open by sending.
+    for _ in 0..4 {
+        programs.send(&out(4002));
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(programs.receive(&reply(4002)), XDP_PASS);
+    assert_eq!(programs.events(FlowEvent::Created), 3);
+}
+
+/// The kernel strips any number of tags with VLAN ID 0, so their sender could be a listed address.
+#[test]
+#[ignore = "requires root"]
+fn frames_with_more_than_two_tags_are_dropped() {
+    for policy in [ALL, TRACK, NFTABLES] {
+        let mut programs = Programs::new(policy);
+        for source in [LISTED, UNLISTED] {
+            for tags in 3..=5 {
+                let tagged = Ip {
+                    tags,
+                    ..v4(source, OURS, TCP)
+                };
+                assert_eq!(programs.receive(&tagged.frame(&tcp(ACK))), XDP_DROP);
+            }
+        }
+        assert_eq!(programs.packets(Family::Other, true), 6);
+        assert_eq!(programs.list_drops(Family::Other), [0; MAX_LISTS as usize]);
+        let tagged = Ip {
+            tags: 2,
+            ..v4(UNLISTED, OURS, TCP)
+        };
+        assert_eq!(programs.receive(&tagged.frame(&tcp(SYN))), XDP_PASS);
+    }
 }

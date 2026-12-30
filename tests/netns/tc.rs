@@ -111,3 +111,20 @@ fn refuses_a_hardware_flowtable_without_the_override() {
     let allowed = EGRESS.replace("[tc]", "[tc]\nallow_hardware_flowtable_bypass = true");
     net.start(&net.config("allowed", &allowed), ATTACHED).stop();
 }
+
+/// The outermost tag travels beside the frame, not in it, so the programs see one tag less here.
+#[test]
+#[ignore = "requires root"]
+fn stacked_vlan_tags_do_not_hide_an_address() {
+    let net = listed();
+    net.nest_vlans();
+    net.list("outbound", &["198.18.2.2/32", "198.18.3.2/32"]);
+    let _daemon = net.start(&net.config("tc", EGRESS), ATTACHED);
+    net.wan.assert_ping("198.18.1.1");
+    for depth in 2..=4 {
+        net.wan.assert_no_ping(&format!("198.18.{depth}.1"));
+    }
+    // The deepest address is not listed: its frames have too many tags.
+    assert!(net.packets("tc", "wan0", "other", "drop") > 0);
+    assert!(net.list_drops("tc", "outbound", "ipv4") > 0);
+}

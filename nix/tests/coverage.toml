@@ -18,6 +18,7 @@
 "xdp.allow_nftables_overlap" = "combined"
 "xdp.flow_max_entries" = "xdp"
 "xdp.flow_timeout_secs" = "xdp"
+"xdp.flow_unreplied_timeout_secs" = "xdp"
 "xdp.allow_hardware_flowtable_bypass" = "xdp"
 "xdp.cleanup_on_exit" = "lifecycle"
 "xdp.rules.list" = "xdp"

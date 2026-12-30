@@ -5,7 +5,8 @@
 use crate::Family;
 
 const ETHERNET: usize = 14;
-const MAX_VLAN_TAGS: usize = 2;
+/// Tags the programs look behind. Frames with more are dropped.
+pub const MAX_VLAN_TAGS: usize = 2;
 const MAX_IPV6_EXTENSIONS: usize = 8;
 
 const ICMP: u8 = 1;
@@ -18,8 +19,6 @@ const UDP_LITE: u8 = 136;
 
 const TCP_SYN: u8 = 0x02;
 const TCP_ACK: u8 = 0x10;
-const ICMP_ECHO_REQUEST: u8 = 8;
-const ICMPV6_ECHO_REQUEST: u8 = 128;
 
 /// Bounds-checked access to a packet that starts at its Ethernet header.
 pub trait Packet {
@@ -39,18 +38,42 @@ pub enum Network {
     Ipv6 { offset: usize },
 }
 
-/// Skip Ethernet and up to two VLAN tags. `None` for anything that is not well-formed IP.
+/// Why a frame has no [`Network`] header to look at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unparsed {
+    /// Not well-formed IP, which the kernel does not accept as IP either.
+    NotIp,
+    /// More than [`MAX_VLAN_TAGS`]. The kernel strips any number of tags with VLAN ID 0, so a
+    /// listed address could be behind them.
+    TooManyTags,
+}
+
+/// 802.1Q or 802.1ad.
 #[inline(always)]
-pub fn network<P: Packet + ?Sized>(packet: &P) -> Option<Network> {
+pub const fn is_vlan(ether_type: u16) -> bool {
+    matches!(ether_type, 0x8100 | 0x88a8)
+}
+
+/// Skip Ethernet and the VLAN tags.
+#[inline(always)]
+pub fn network<P: Packet + ?Sized>(packet: &P) -> Result<Network, Unparsed> {
     let mut offset = ETHERNET;
-    let mut ether_type = u16::from_be_bytes(packet.read(12)?);
+    let mut ether_type = u16::from_be_bytes(packet.read(12).ok_or(Unparsed::NotIp)?);
     for _ in 0..MAX_VLAN_TAGS {
-        if ether_type != 0x8100 && ether_type != 0x88a8 {
+        if !is_vlan(ether_type) {
             break;
         }
-        ether_type = u16::from_be_bytes(packet.read(offset + 2)?);
+        ether_type = u16::from_be_bytes(packet.read(offset + 2).ok_or(Unparsed::NotIp)?);
         offset += 4;
     }
+    if is_vlan(ether_type) {
+        return Err(Unparsed::TooManyTags);
+    }
+    ip_header(packet, ether_type, offset).ok_or(Unparsed::NotIp)
+}
+
+#[inline(always)]
+fn ip_header<P: Packet + ?Sized>(packet: &P, ether_type: u16, offset: usize) -> Option<Network> {
     let [first] = packet.read(offset)?;
     match ether_type {
         0x0800 if first >> 4 == 4 && first & 0x0f >= 5 => {
@@ -148,22 +171,33 @@ pub fn judge<P: Packet + ?Sized>(packet: &P, network: Network, transport: Transp
         Transport::LaterFragment => return Verdict::Pass,
         Transport::Unreadable => return Verdict::Drop,
     };
-    let echo_request = match (network, protocol) {
-        (_, TCP) => {
-            return match packet.read(offset + 13) {
-                Some([flags]) if flags & (TCP_SYN | TCP_ACK) != TCP_SYN => Verdict::Pass,
-                _ => Verdict::Drop,
-            };
-        }
-        (Network::Ipv4 { .. }, ICMP) => ICMP_ECHO_REQUEST,
-        (Network::Ipv6 { .. }, ICMPV6) => ICMPV6_ECHO_REQUEST,
-        _ if has_ports(protocol) && packet.read::<4>(offset).is_none() => return Verdict::Drop,
+    let passes = match (network, protocol) {
+        (_, TCP) => packet
+            .read(offset + 13)
+            .is_some_and(|[flags]: [u8; 1]| flags & (TCP_SYN | TCP_ACK) != TCP_SYN),
+        (Network::Ipv4 { .. }, ICMP) => packet
+            .read(offset)
+            .is_some_and(|[kind]: [u8; 1]| !is_icmp_request(kind)),
+        (Network::Ipv6 { .. }, ICMPV6) => packet
+            .read(offset)
+            .is_some_and(|[kind]: [u8; 1]| !is_icmpv6_request(kind)),
+        _ if has_ports(protocol) && packet.read::<4>(offset).is_none() => false,
         _ => return Verdict::NeedsState,
     };
-    match packet.read(offset) {
-        Some([kind]) if kind != echo_request => Verdict::Pass,
-        _ => Verdict::Drop,
-    }
+    if passes { Verdict::Pass } else { Verdict::Drop }
+}
+
+/// Echo, timestamp, information and address mask requests: the types conntrack starts a
+/// connection for.
+#[inline(always)]
+const fn is_icmp_request(kind: u8) -> bool {
+    matches!(kind, 8 | 13 | 15 | 17)
+}
+
+/// Echo requests and node information queries.
+#[inline(always)]
+const fn is_icmpv6_request(kind: u8) -> bool {
+    matches!(kind, 128 | 139)
 }
 
 #[inline(always)]
@@ -333,13 +367,26 @@ mod tests {
     }
 
     #[test]
-    fn only_echo_requests_are_new_icmp() {
-        assert_eq!(verdict(&ipv4(0, ICMP, 0, 0, &[8, 0])), Verdict::Drop);
-        assert_eq!(verdict(&ipv4(0, ICMP, 0, 0, &[0, 0])), Verdict::Pass);
-        assert_eq!(verdict(&ipv4(0, ICMP, 0, 0, &[3, 4])), Verdict::Pass);
-        assert_eq!(verdict(&ipv6(ICMPV6, &[], &[128, 0])), Verdict::Drop);
-        assert_eq!(verdict(&ipv6(ICMPV6, &[], &[129, 0])), Verdict::Pass);
-        assert_eq!(verdict(&ipv6(ICMPV6, &[], &[135, 0])), Verdict::Pass);
+    fn only_requests_are_new_icmp() {
+        for kind in 0..=u8::MAX {
+            let expected = |requests: &[u8]| {
+                if requests.contains(&kind) {
+                    Verdict::Drop
+                } else {
+                    Verdict::Pass
+                }
+            };
+            assert_eq!(
+                verdict(&ipv4(0, ICMP, 0, 0, &[kind, 0])),
+                expected(&[8, 13, 15, 17]),
+                "ICMP type {kind}"
+            );
+            assert_eq!(
+                verdict(&ipv6(ICMPV6, &[], &[kind, 0])),
+                expected(&[128, 139]),
+                "ICMPv6 type {kind}"
+            );
+        }
     }
 
     #[test]
@@ -366,7 +413,13 @@ mod tests {
             assert_eq!(verdict(&ipv4(tags, TCP, 10, 0, &tcp(2))), Verdict::Drop);
             assert_eq!(verdict(&ipv4(tags, TCP, 10, 0, &tcp(16))), Verdict::Pass);
         }
-        assert_eq!(network(&ipv4(3, TCP, 0, 0, &tcp(2))[..]), None);
+        for tags in 3..6 {
+            assert_eq!(
+                network(&ipv4(tags, TCP, 0, 0, &tcp(2))[..]),
+                Err(Unparsed::TooManyTags)
+            );
+        }
+        assert_eq!(network(&ethernet(0, 0x0806)[..]), Err(Unparsed::NotIp));
         let mut long = vec![0; 24];
         long[1] = 2;
         let mut authentication = vec![0; 24];
@@ -397,7 +450,7 @@ mod tests {
     }
 
     fn key(frame: &[u8], travel: Travel) -> Option<FlowKey> {
-        let network = network(frame)?;
+        let network = network(frame).ok()?;
         flow_key(frame, network, transport(frame, network), travel)
     }
 
@@ -430,7 +483,7 @@ mod tests {
                 frame[12..14].copy_from_slice(&kind.to_be_bytes());
                 frame[14] = first;
             }
-            if let Some(network) = network(&frame[..]) {
+            if let Ok(network) = network(&frame[..]) {
                 let transport = transport(&frame[..], network);
                 judge(&frame[..], network, transport);
                 flow_key(&frame[..], network, transport, Travel::In);

@@ -29,6 +29,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/cidrwall /usr/local/bin/cidrwall
-COPY config/cidrwall.toml /etc/cidrwall/cidrwall.toml
+# A sample to copy, not a default: only the user knows which interface is which.
+COPY config/cidrwall.toml /usr/share/cidrwall/cidrwall.toml
 
 ENTRYPOINT ["cidrwall"]

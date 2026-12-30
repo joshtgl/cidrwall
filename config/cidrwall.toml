@@ -28,6 +28,7 @@ allow_nftables_overlap = false
 # For rules with udp = "track".
 flow_max_entries = 65536
 flow_timeout_secs = 180
+flow_unreplied_timeout_secs = 30
 allow_hardware_flowtable_bypass = false
 cleanup_on_exit = false
 
@@ -54,14 +55,21 @@ reconcile_secs = 60
 # file = "/run/cidrwall/status.json"
 # interval_secs = 5
 
-# Drop only connections that listed addresses start, so replies to our own still arrive. This needs a
-# stateful firewall that drops unsolicited WAN traffic, and Linux 6.6+; see the README.
-[[xdp.rules]]
+# Drop only connections that listed addresses start, to this host or through it, so replies to our own
+# still arrive. "Which backend should I use?" in the README says when XDP is the better choice.
+[[rules.input]]
 list = "inbound"
 ingress_zones = ["WAN"]
 connections = "new"
-udp = "track"
 
+[[rules.forward]]
+list = "inbound"
+match = "source"
+ingress_zones = ["WAN"]
+egress_zones = ["LAN", "GUEST", "VPN1", "VPN2"]
+connections = "new"
+
+# Drop everything sent to listed addresses. TC needs Linux 6.6+.
 [[tc.rules]]
 list = "outbound"
 egress_zones = ["WAN"]

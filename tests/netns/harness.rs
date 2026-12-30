@@ -259,6 +259,26 @@ impl Topology {
         }
     }
 
+    /// Nest VLAN interfaces `v1` to `v4` on the WAN link. The one at depth N sends N tags and has the
+    /// addresses 198.18.N.1 on the router and 198.18.N.2 on the WAN host.
+    pub fn nest_vlans(&self) {
+        for (namespace, link, host) in [(&self.router, "wan0", 1), (&self.wan, "eth0", 2)] {
+            let mut below = link.to_owned();
+            for depth in 1..=4 {
+                let name = format!("v{depth}");
+                namespace.ip(&format!(
+                    "link add link {below} name {name} type vlan id {depth}"
+                ));
+                namespace.ip(&format!("addr add 198.18.{depth}.{host}/24 dev {name}"));
+                namespace.ip(&format!("link set {name} up"));
+                below = name;
+            }
+        }
+        for depth in 1..=4 {
+            self.router.assert_ping(&format!("198.18.{depth}.2"));
+        }
+    }
+
     pub fn bpffs(&self) -> PathBuf {
         self.dir.join("bpffs")
     }

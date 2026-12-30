@@ -32,6 +32,10 @@ const IPV4: [&str; 2] = ["IPV4_A", "IPV4_B"];
 const IPV6: [&str; 2] = ["IPV6_A", "IPV6_B"];
 const POLICY: &str = "POLICY";
 
+/// `ARPHRD_ETHER` and `ARPHRD_LOOPBACK`, the device types whose packets start with an Ethernet
+/// header.
+const ETHERNET_TYPES: [u32; 2] = [1, 772];
+
 type Trie<K> = LpmTrie<MapData, K, u8>;
 
 /// Map capacities, per address family.
@@ -342,7 +346,15 @@ pub fn remove_pins(
     Ok(())
 }
 
-/// Interface indexes by name. An interface that was recreated has a new one.
+fn read_number(path: &Path) -> Result<u32> {
+    fs::read_to_string(path)
+        .with_context(|| format!("read {}", path.display()))?
+        .trim()
+        .parse()
+        .with_context(|| format!("parse {}", path.display()))
+}
+
+/// Interface indexes by name. Every interface must carry Ethernet frames. An interface that was recreated has a new one.
 pub fn resolve_interfaces<'a>(
     label: &str,
     names: impl IntoIterator<Item = &'a String>,
@@ -352,12 +364,16 @@ pub fn resolve_interfaces<'a>(
         if name.contains('/') || name == "." || name == ".." {
             bail!("invalid interface name {name:?}");
         }
-        let path = Path::new("/sys/class/net").join(name).join("ifindex");
-        let ifindex: u32 = fs::read_to_string(&path)
-            .with_context(|| format!("{label} interface {name:?} does not exist"))?
-            .trim()
-            .parse()
-            .with_context(|| format!("read interface index from {}", path.display()))?;
+        let device = Path::new("/sys/class/net").join(name);
+        let ifindex = read_number(&device.join("ifindex"))
+            .with_context(|| format!("{label} interface {name:?} does not exist"))?;
+        // The programs would find no IP header there and let every packet pass.
+        let kind = read_number(&device.join("type"))?;
+        if !ETHERNET_TYPES.contains(&kind) {
+            bail!(
+                "{label} rules cannot filter {name}: its packets have no Ethernet header (device type {kind}), as on WireGuard, PPP and TUN interfaces; use nftables rules for it"
+            );
+        }
         if interfaces.insert(ifindex, name.clone()).is_some() {
             bail!("multiple {label} interfaces resolved to ifindex {ifindex}");
         }
