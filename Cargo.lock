@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "cidrwall"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "cidrwall-common"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aya",
  "proptest",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "cidrwall-ebpf"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "aya-ebpf",
  "cidrwall-common",
